@@ -33,6 +33,8 @@ export interface PlanOptions {
 	machineWid: number;
 	cell: number;
 	skipThrow?: boolean;
+	/** Curves mode: when no curve fits, widen a spine or rib into a spin corridor to reach what's left. */
+	spinFallback: boolean;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -110,7 +112,8 @@ export const DEFAULTS: PlanOptions = {
 	extra: 40,
 	machineLen: 42 * IN,
 	machineWid: 28 * IN,
-	cell: 0.2
+	cell: 0.2,
+	spinFallback: true
 };
 
 // ---------- vector helpers ----------
@@ -558,7 +561,8 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 			for (const nd of nodes)
 				if (nd.kind === 'lane' && nd.len >= 2.5 && !used.has('c' + nd.id)) cands.push({ key: 'c' + nd.id, b: () => corridor(nd) });
 		} else {
-			const angs = [P.ribAngle, Math.PI / 2];
+			// gentle turns need shorter arcs, so they still fit where a wide curve would leave the area
+			const angs = [...new Set([10, 20, 30, 60, 90].map((d) => (d * Math.PI) / 180).concat(P.ribAngle))];
 			for (const nd of nodes) {
 				if (!(nd.kind === 'spine' || nd.kind === 'rib') || nd.len - nd.straightFrom < 1.5) continue;
 				for (const side of [1, -1])
@@ -573,6 +577,18 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 			const gn = tryOut(c.b);
 			if (gn < minGain) used.add(c.key); // coverage only grows, so it never becomes worth it
 			if (!best || gn > best.gn) best = { gn, ...c };
+		}
+		if ((!best || best.gn < minGain) && P.mode === 'curves' && P.spinFallback) {
+			// No gentle curve fits any more: try widening a spine or rib into a spin corridor.
+			for (const nd of nodes) {
+				if (!(nd.kind === 'spine' || nd.kind === 'rib') || nd.len - nd.straightFrom < 2.5) continue;
+				const key = 'c' + nd.id;
+				if (used.has(key)) continue;
+				const b = () => corridor(nd);
+				const gn = tryOut(b);
+				if (gn < minGain) used.add(key);
+				if (!best || gn > best.gn) best = { gn, key, b };
+			}
 		}
 		if (!best || best.gn < minGain) break;
 		used.add(best.key);

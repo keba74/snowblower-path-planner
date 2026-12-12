@@ -10,6 +10,7 @@ export interface Params {
 	margin: number; // in
 	throwDist: number; // ft
 	extra: number;
+	spinFallback: boolean;
 }
 
 export interface SiteState {
@@ -26,7 +27,7 @@ export interface SavedSite {
 	data: SiteState;
 }
 
-export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40 };
+export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true };
 
 // Keys kept from the first single-file version so earlier saves still load.
 const KEY = 'yarbo-path-sites-v1';

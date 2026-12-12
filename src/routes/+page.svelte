@@ -50,7 +50,7 @@
 		{ k: 'extra', label: 'Most spines and branches to add', unit: '', min: 1, max: 80, step: 1, note: 'They are added automatically wherever snow is left.' }
 	];
 
-	function setParam(k: keyof Params, v: number | string) {
+	function setParam(k: keyof Params, v: number | string | boolean) {
 		S.params = { ...S.params, [k]: v };
 		changed();
 	}
@@ -122,7 +122,8 @@
 			ribAngle: (p.ribAngle * Math.PI) / 180,
 			margin: p.margin * IN,
 			throwDist: p.throwDist * FT,
-			extra: p.extra
+			extra: p.extra,
+			spinFallback: p.spinFallback
 		};
 	}
 	function replan() {
@@ -549,13 +550,18 @@
 		<h2>3. Pattern</h2>
 		<div class="seg" role="radiogroup" aria-label="Pattern">
 			<button role="radio" aria-checked={p.mode === 'curves'} class:on={p.mode === 'curves'} onclick={() => setParam('mode', 'curves')}>
-				<b>Gentle curves</b><span>Spines from the hub with branching ribs. No spins away from the hub.</span>
+				<b>Gentle curves</b><span>Spines from the hub with branching ribs on gentle arcs.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'spin'} class:on={p.mode === 'spin'} onclick={() => setParam('mode', 'spin')}>
 				<b>Spin corridors</b><span>Wide cleared corridors, then straight lanes at 90° with spins on the corridor.</span>
 			</button>
 		</div>
 		<p class="hint">Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.</p>
+		{#if p.mode === 'curves'}
+			<label class="check"
+				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
+			>
+		{/if}
 		{#each sliders.filter((s) => !s.modes || s.modes.includes(p.mode)) as s (s.k)}
 			<div class="sl">
 				<label for={'s_' + String(s.k)}>{s.label}</label>
