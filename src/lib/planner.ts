@@ -108,6 +108,8 @@ export interface PlanStats {
 	secondPasses: number;
 	/** all spinning, in quarter turns */
 	turns: number;
+	/** plowing distance over ground that was already cleared */
+	replowD: number;
 }
 
 export interface PlanResult {
@@ -1173,26 +1175,35 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	// cleared, since fresh snow on any side gets the machine stuck front or back.
 	const lanesMode = P.mode === 'lanes';
 	const E = makeGrid(A, cell);
+	// spins are checked on the fine grid, the same way the finished plan is checked
+	const Ef = lanesMode ? makeGrid(A, G.cell) : E;
 	const stampE = (pts: Pt[]) => {
+		if (!lanesMode) return;
 		// a cell counts as cleared only when the blade covers it, not just touches it
-		if (lanesMode) stamp(E, pts, hw - 0.5 * cell, 1, false);
+		stamp(E, pts, hw - 0.5 * E.cell, 1, false);
+		stamp(Ef, pts, hw, 1, false);
 	};
 	const QUARTER = 3 * FT; // a 90° spin costs about as much battery as 3 ft of driving
-	const spinR = halfFoot + 0.5 * cell;
+	const spinR = halfFoot + 0.5 * E.cell;
 	function spinIn(p: Pt): boolean {
 		if (hubD >= 0 && len(sub(p, hub)) < 0.05) return true; // the turning pad
-		const i0 = Math.floor((p[0] - spinR - E.x0) / E.cell),
-			i1 = Math.floor((p[0] + spinR - E.x0) / E.cell),
-			j0 = Math.floor((p[1] - spinR - E.y0) / E.cell),
-			j1 = Math.floor((p[1] + spinR - E.y0) / E.cell);
-		if (i0 < 0 || j0 < 0 || i1 >= E.nx || j1 >= E.ny) return false;
+		const F = Ef,
+			rIn = halfFoot,
+			rClr = halfFoot - F.cell;
+		const i0 = Math.floor((p[0] - rIn - F.x0) / F.cell),
+			i1 = Math.floor((p[0] + rIn - F.x0) / F.cell),
+			j0 = Math.floor((p[1] - rIn - F.y0) / F.cell),
+			j1 = Math.floor((p[1] + rIn - F.y0) / F.cell);
+		if (i0 < 0 || j0 < 0 || i1 >= F.nx || j1 >= F.ny) return false;
 		for (let j = j0; j <= j1; j++)
 			for (let i = i0; i <= i1; i++) {
-				const cx = E.x0 + (i + 0.5) * E.cell - p[0],
-					cy = E.y0 + (j + 0.5) * E.cell - p[1];
-				if (cx * cx + cy * cy > spinR * spinR) continue;
-				const k = j * E.nx + i;
-				if (!E.ins[k] || !isClear(E, k)) return false;
+				const cx = F.x0 + (i + 0.5) * F.cell - p[0],
+					cy = F.y0 + (j + 0.5) * F.cell - p[1],
+					r2 = cx * cx + cy * cy;
+				if (r2 > rIn * rIn) continue;
+				const k = j * F.nx + i;
+				if (!F.ins[k]) return false; // the circle must stay inside the area
+				if (r2 <= rClr * rClr && !isClear(F, k)) return false;
 			}
 		return true;
 	}
@@ -1253,7 +1264,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 						open.push(ng + len(sub(ctr(kk), tb)), kk);
 					}
 				}
-			if (gS.size > 60000) return null;
+			if (gS.size > 250000) return null;
 		}
 		if (!came.has(t0)) return null;
 		const cells: Pt[] = [];
@@ -1302,6 +1313,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		return c;
 	}
 	let pose = { p: entry, h: h0 };
+	let skipped = 0;
 	let lastPlow: Pt[] | null = null;
 	const syncPose = () => {
 		pose = poseAfter(raw.length ? raw : seq.slice(-1), pose.p, pose.h);
@@ -1314,21 +1326,38 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 			if (Math.abs(wrap(hT - h)) < 1e-3) return { steps: [], cost: 0 };
 		} else if (Math.abs(wrap(angOf(sub(T, p)) - h)) < 0.02 && Math.abs(wrap(hT - h)) < 0.02 && clearRun(p, T))
 			return { steps: [{ kind: 'transit', pts: [p, T], label: 'Drive on over cleared ground' }], cost: len(sub(T, p)) };
-		// where to turn: right here, or back along the pass just plowed, or straight back on cleared ground
+		// where to turn: right here, on along cleared ground ahead, or back along the pass just plowed
+		// (or straight back on cleared ground), whichever is nearer
 		let X: Pt | null = null;
 		if (spinIn(p)) X = p;
 		else {
+			let ahead: { q: Pt; d: number } | null = null,
+				behind: { q: Pt; d: number; st: Step } | null = null;
+			for (let d = 0.1; d <= 6; d += 0.1) {
+				const q = add(p, mul(dir(h), d));
+				if (!clearRun(p, q)) break;
+				if (spinIn(q)) {
+					ahead = { q, d };
+					break;
+				}
+			}
 			const own = !!lastPlow && len(sub(lastPlow[lastPlow.length - 1], p)) < 0.05;
 			const track = own ? lastPlow!.slice().reverse() : [p, add(p, mul(dir(h), -15))];
 			const L = polyLen(track);
-			for (let d = 0.1; d <= L; d += 0.1) {
+			for (let d = 0.1; d <= Math.min(L, ahead ? ahead.d : Infinity); d += 0.1) {
 				const q = pointAt(track, d).p;
 				if (!own && !clearRun(p, q)) break;
 				if (spinIn(q)) {
-					X = q;
-					out.push({ kind: 'reverse', pts: slice(track, 0, d), label: own ? 'Back up along the pass just plowed' : 'Back up on cleared ground' });
+					behind = { q, d, st: { kind: 'reverse', pts: slice(track, 0, d), label: own ? 'Back up along the pass just plowed' : 'Back up on cleared ground' } };
 					break;
 				}
+			}
+			if (behind) {
+				X = behind.q;
+				out.push(behind.st);
+			} else if (ahead) {
+				X = ahead.q;
+				out.push({ kind: 'transit', pts: [p, ahead.q], label: 'Drive on over cleared ground' });
 			}
 		}
 		if (!X) return null;
@@ -1375,7 +1404,9 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	/** Reverse distance from the end of a just-plowed pass to the first spot where it can spin. */
 	function exitCost(pts: Pt[]) {
 		E.gen++;
-		stamp(E, pts, hw - 0.5 * cell, 1, true);
+		Ef.gen++;
+		stamp(E, pts, hw - 0.5 * E.cell, 1, true);
+		stamp(Ef, pts, hw, 1, true);
 		const L = polyLen(pts),
 			rv = pts.slice().reverse();
 		let c = L + QUARTER * 2;
@@ -1385,10 +1416,99 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 				break;
 			}
 		E.gen++;
+		Ef.gen++;
 		return c;
 	}
-	function lanePass(nd: PNode, second: boolean) {
+	/** Where along a pass there is still snow under the blade: [first, last] distance, or null. */
+	function freshRange(pts: Pt[]): [number, number] | null {
+		const L = polyLen(pts),
+			step = E.cell * 0.7;
+		let d0 = -1,
+			d1 = -1;
+		for (let d = 0; d <= L + 1e-9; d += step) {
+			const { p, h } = pointAt(pts, Math.min(d, L)),
+				nn = left(dir(h));
+			let n = 0;
+			for (let o = -hw * 0.9; o <= hw * 0.9 + 1e-9; o += E.cell * 0.7) {
+				const k = cellAt(E, add(p, mul(nn, o)));
+				if (k >= 0 && E.ins[k] && !isClear(E, k)) n++;
+			}
+			if (n >= 2) {
+				if (d0 < 0) d0 = d;
+				d1 = d;
+			}
+		}
+		return d0 < 0 ? null : [Math.max(0, d0 - 0.3), Math.min(L, d1 + 0.4)];
+	}
+	/** Second passes: where thrown-back snow lies along a pass, or null. */
+	function snowRange(pts: Pt[]): [number, number] | null {
+		const L = polyLen(pts),
+			step = G.cell * 2;
+		let d0 = -1,
+			d1 = -1;
+		for (let d = 0; d <= L + 1e-9; d += step) {
+			const { p, h } = pointAt(pts, Math.min(d, L)),
+				nn = left(dir(h));
+			let sn = 0;
+			for (let o = -hw; o <= hw + 1e-9; o += G.cell) {
+				const k = cellAt(G, add(p, mul(nn, o)));
+				if (k >= 0 && G.ins[k]) sn += snow[k];
+			}
+			if (sn >= 0.5) {
+				if (d0 < 0) d0 = d;
+				d1 = d;
+			}
+		}
+		return d0 < 0 ? null : [Math.max(0, d0 - 0.5), Math.min(L, d1 + 0.5)];
+	}
+	/** Plow only where there's snow: cleared stretches before it are driven, after it are left out. */
+	function plowFresh(pts: Pt[], label: string, warn: boolean | undefined, second: boolean, keepTail: boolean): { pts: Pt[]; d1: number } | null {
+		const L = polyLen(pts);
+		const fr = second ? snowRange(pts) : freshRange(pts);
+		if (!fr) {
+			if (keepTail) raw.push({ kind: 'transit', pts, label: 'Drive over cleared ground' });
+			return null;
+		}
+		const [d0, d1] = fr;
+		if (d0 > 0.05) raw.push({ kind: 'transit', pts: slice(pts, 0, d0), label: 'Drive over cleared ground' });
+		const plowed = slice(pts, d0, d1);
+		raw.push({ kind: 'plow', pts: plowed, label, warn, second });
+		stampE(plowed);
+		if (keepTail && d1 < L - 0.05) raw.push({ kind: 'transit', pts: slice(pts, d1, L), label: 'Drive on over cleared ground' });
+		return { pts: plowed, d1 };
+	}
+	/** A straight lane whose spin spot isn't clear yet: spin a little along the parent and S-curve over. */
+	function sEntry(nd: PNode): PNode | null {
+		const par = nd.parent!;
+		if (nd.pts.length !== 2) return null;
+		for (let e = 0.1; e <= 3; e += 0.1)
+			for (const sg of [1, -1]) {
+				const dd = nd.attachD + sg * e;
+				if (dd < par.straightFrom || dd > par.len) continue;
+				const q = pointAt(par.pts, dd);
+				if (!spinIn(q.p)) continue;
+				const hl = nd.h0,
+					shift = nd.attachD - dd,
+					phi = Math.acos(Math.max(-1, 1 - Math.abs(shift) / (2 * R)));
+				const L0 = left(dir(hl)),
+					sgn = Math.sign((L0[0] * dir(q.h)[0] + L0[1] * dir(q.h)[1]) * shift) || 1;
+				const a1 = arc(q.p, hl, sgn * phi, R),
+					a2 = arc(a1[a1.length - 1], hl + sgn * phi, -sgn * phi, R),
+					ap = a1.concat(a2.slice(1)),
+					e2 = ap[ap.length - 1];
+				const rest = (nd.pts[1][0] - e2[0]) * dir(hl)[0] + (nd.pts[1][1] - e2[1]) * dir(hl)[1];
+				if (rest < 0.3 || !ap.every((x) => inside(x, A))) continue;
+				const pts = ap.concat([add(e2, mul(dir(hl), rest))]);
+				return { ...nd, pts, attachD: dd, len: polyLen(pts), straightFrom: polyLen(ap) };
+			}
+		return null;
+	}
+	function lanePass(nd0: PNode, second: boolean) {
 		syncPose();
+		// nothing left to plow on it: skip it (corridors and strips are always cleared in full)
+		if (!second && !nodes.some((o) => o.parent === nd0 && o.kind === 'side') && nd0.kind !== 'side' && nd0.kind !== 'corridor' && !freshRange(nd0.pts)) return;
+		if (second && !snowRange(nd0.pts)) return;
+		const nd = nd0.entry === 'spin' && nd0.parent && nd0.kind === 'lane' && !spinIn(pointAt(nd0.parent.pts, nd0.attachD).p) ? (sEntry(nd0) ?? nd0) : nd0;
 		const pa = nd.parent ? pointAt(nd.parent.pts, nd.attachD) : null;
 		if (!pa || nd.kind === 'pad' || nd === entrySpine) return runPass(nd, second);
 		const label = (second ? 'Second pass: ' : '') + nd.label;
@@ -1399,6 +1519,8 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 			tr.steps.push(mkPivot(pa.p, nd.h0, 'Spin on the cleared corridor'));
 			tr.cost = costOf(tr.steps, pose.h);
 		}
+		// the tree route is only good if every spin on it is on cleared ground by now
+		if (tr.steps.some((x) => x.kind === 'pivot' && !spinIn(x.at!))) tr.cost += 1e6;
 		const nv = navPlan(pa.p, hStart);
 		const fwd = nv && nv.cost < tr.cost ? { ...nv, tree: false } : { ...tr, tree: true };
 		const fwdCost = fwd.cost + nd.len + exitCost(nd.pts);
@@ -1415,19 +1537,23 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 				break;
 			}
 		}
+		// no way in without spinning on snow: leave it rather than risk getting stuck
+		if (fwd.cost >= 1e6 && !bwd) {
+			skipped++;
+			return;
+		}
 		if (bwd && bwd.cost < fwdCost) {
 			apply(bwd.steps);
 			const u = mul(sub(nd.pts[1], nd.pts[0]), 1 / nd.len),
 				stub = nd.len - bwd.dQ;
 			if (stub > 0.1) {
-				raw.push({ kind: 'plow', pts: [bwd.Q, nd.pts[1]], label: label + ' (far end)', warn: nd.warn, second });
-				stampE([bwd.Q, nd.pts[1]]);
-				raw.push({ kind: 'reverse', pts: [nd.pts[1], bwd.Q], label: `Back up along ${nd.label.toLowerCase()}` });
+				const sp = plowFresh([bwd.Q, nd.pts[1]], label + ' (far end)', nd.warn, second, false);
+				if (sp) raw.push({ kind: 'reverse', pts: [sp.pts[sp.pts.length - 1], bwd.Q], label: `Back up along ${nd.label.toLowerCase()}` });
 				raw.push(mkPivot(bwd.Q, angOf(u) + Math.PI));
 			}
-			raw.push({ kind: 'plow', pts: [bwd.Q, nd.pts[0]], label, warn: nd.warn, second });
-			stampE([bwd.Q, nd.pts[0]]);
-			lastPlow = [bwd.Q, nd.pts[0]];
+			// on to the parent corridor even past the snow, so it can spin there
+			plowFresh([bwd.Q, nd.pts[0]], label, nd.warn, second, true);
+			lastPlow = null;
 			curNode = nd.parent;
 			curD = nd.attachD;
 			syncPose();
@@ -1439,11 +1565,11 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		} else apply(fwd.steps);
 		curNode = nd.parent;
 		curD = nd.attachD;
-		raw.push({ kind: 'plow', pts: nd.pts, label, warn: nd.warn, second });
-		stampE(nd.pts);
-		lastPlow = nd.pts;
+		const plowed = plowFresh(nd.pts, label, nd.warn, second, false);
+		const dEnd = plowed ? plowed.d1 : nd.len;
+		lastPlow = slice(nd.pts, 0, dEnd);
 		curNode = nd;
-		curD = nd.len;
+		curD = dEnd;
 		syncPose();
 	}
 	function goHome() {
@@ -1470,11 +1596,36 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	const st0 = G.cell * 0.6,
 		landR = 0.35;
 	const deposits = new Map<number, ThrowMark[]>(); // cell -> throws whose snow is lying there
+	let replowD = 0;
+	/** length of a pass that still has fresh ground under the blade */
+	function freshLen(pts: Pt[]) {
+		let f = 0;
+		for (let q = 1; q < pts.length; q++) {
+			const a = pts[q - 1],
+				e = sub(pts[q], a),
+				L = len(e);
+			if (L < 1e-9) continue;
+			const t = mul(e, 1 / L),
+				n = left(t),
+				nu = Math.max(1, Math.ceil(L / st0));
+			for (let u = 0; u < nu; u++) {
+				const c = add(a, mul(t, (L * (u + 0.5)) / nu));
+				let k2 = 0;
+				for (let o = -hw * 0.9; o <= hw * 0.9 + 1e-9; o += G.cell) {
+					const k = cellAt(G, add(c, mul(n, o)));
+					if (k >= 0 && G.ins[k] && G.clr[k] < 0) k2++;
+				}
+				if (k2 >= 2) f += L / nu;
+			}
+		}
+		return f;
+	}
 	function simulate(from: number) {
 		for (let idx = from; idx < seq.length; idx++) {
 			const st = seq[idx];
 			if (st.kind !== 'plow') continue;
 			st.idx = idx;
+			if (!st.second) replowD += polyLen(st.pts) - freshLen(st.pts);
 			stamp(G, st.pts, hw, idx, false);
 			const marks: ThrowMark[] = [];
 			let along = 0,
@@ -1588,12 +1739,23 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	if (lanesMode) {
 		// a pass whose spin spot isn't cleared yet waits until it is
 		const ready = (nd: PNode) => nd.entry !== 'spin' || !nd.parent || spinIn(pointAt(nd.parent.pts, nd.attachD).p);
-		const left0 = order.slice();
+		const left0 = order.slice(),
+			waited = new Set<PNode>();
 		// Among passes about as far from a throw line as the farthest one left (within 2.5 m), take the
 		// one that starts nearest, so neighbouring lanes go one after another, back and forth.
 		while (left0.length) {
 			const ok = left0.filter((nd) => (deps.get(nd) ?? []).every((x) => !left0.includes(x)) && ready(nd));
 			let pick = left0[0];
+			if (!ok.length) {
+				// nothing can start on cleared ground: put one that waits for a spin spot to the back, once
+				const w = left0.find((nd) => !waited.has(nd) && (deps.get(nd) ?? []).every((x) => !left0.includes(x)));
+				if (w) {
+					waited.add(w);
+					left0.splice(left0.indexOf(w), 1);
+					left0.push(w);
+					continue;
+				}
+			}
 			if (ok.length) {
 				syncPose();
 				const top = Math.max(...ok.map((nd) => dOf.get(nd)!));
@@ -1670,6 +1832,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx);
 		if (!st.ok) badSpin++;
 	});
+	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
 	if (badSpin) warnings.push(`${badSpin} spins happen where the ground isn't fully cleared yet (red circles).`);
 
 	const plowN = seq.filter((x) => x.kind === 'plow').length;
@@ -1723,7 +1886,8 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 			snowWrong: snowWrong / total,
 			snowLeft: snowLeft / total,
 			secondPasses,
-			turns
+			turns,
+			replowD
 		}
 	};
 }

@@ -50,6 +50,8 @@ export interface RunStats {
 	turns: number;
 	/** battery estimate: metres driven, with a 90° spin counted as 3 ft */
 	effort: number;
+	/** driving or plowing over ground that is already cleared */
+	overD: number;
 }
 
 export interface RunResult {
@@ -158,7 +160,7 @@ export function buildRun(
 		warnings,
 		areas: [],
 		unreached: [...runSet].map((id) => byId.get(id)!.name),
-		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0, turns: 0, effort: 0 }
+		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0, turns: 0, effort: 0, overD: 0 }
 	};
 	if (!dock) {
 		warnings.push('Set the dock, then draw a pathway from it into an area.');
@@ -515,6 +517,7 @@ export function buildRun(
 		st.added += s.added;
 		st.badSpin += s.badSpin;
 		st.fieldSpins += s.fieldSpins;
+		st.overD += s.replowD;
 	}
 	if (area) for (const k of ['coverage', 'snowOut', 'snowLeft', 'snowWrong'] as const) st[k] /= area;
 	st.areaM2 = area;
@@ -531,6 +534,7 @@ export function buildRun(
 		else st.trD += polyLen(x.pts);
 	}
 	st.effort = st.plowD + st.revD + st.trD + st.turns * 0.9144;
+	st.overD += st.revD + st.trD;
 	for (const r of reports) if (plans.has(r.id) && !visited.has(r.id)) r.error = 'not reached over cleared ground';
 	for (const [id, { area }] of plans) if (!visited.has(id)) warnings.push(`“${area.name}” is planned but the robot can't get to it over cleared ground, so it is left out.`);
 	if (!plans.size && !unreached.length && runSet.size) warnings.push('None of the areas in this run could be planned.');

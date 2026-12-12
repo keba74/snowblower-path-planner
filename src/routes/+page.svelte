@@ -558,6 +558,7 @@
 			...(s.pathD > 0 ? [[fmtFt(s.pathD), 'of pathways plowed']] : []),
 			[fmtFt(s.plowD), 'plowing forward'],
 			[fmtFt(s.revD), 'backing up on cleared snow'],
+			[fmtFt(s.overD), 'in all over ground already cleared'],
 			[fmtFt(s.trD), 'driving on cleared snow'],
 			[`${s.pivots}`, `spins (${Math.round(s.turns)} quarter turns)`],
 			[`${Math.round(s.snowOut * 100)}%`, throwLabel],
@@ -821,7 +822,7 @@
 		{#if !result?.steps.length && !error}<p class="hint">{!S.areas.length ? 'Draw an area to see a path.' : !S.dock ? 'Set the dock to see a path.' : 'Draw a pathway from the dock into an area to see a path.'}</p>{/if}
 		{#if compare.length}
 			<table class="cmp">
-				<thead><tr><th>Pattern</th><th>Battery*</th><th>Backing up</th><th>Spins</th><th>Cleared</th></tr></thead>
+				<thead><tr><th>Pattern</th><th>Battery*</th><th>Over cleared**</th><th>Spins</th><th>Cleared</th></tr></thead>
 				<tbody>
 					{#each compare as c (c.k)}
 						{@const best = Math.min(...compare.filter((x) => x.s).map((x) => x.s!.effort))}
@@ -829,7 +830,7 @@
 							<td>{c.label}</td>
 							{#if c.s}
 								<td class:best={c.s.effort === best}>{fmtFt(c.s.effort)}</td>
-								<td>{fmtFt(c.s.revD)}</td>
+								<td>{fmtFt(c.s.overD)}</td>
 								<td>{c.s.pivots}</td>
 								<td>{(c.s.coverage * 100).toFixed(1)}%</td>
 							{:else}
@@ -839,7 +840,7 @@
 					{/each}
 				</tbody>
 			</table>
-			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. Tap a row to switch pattern.</p>
+			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. Tap a row to switch pattern.</p>
 		{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
