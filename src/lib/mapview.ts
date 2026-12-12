@@ -1,9 +1,9 @@
 import type * as Leaflet from 'leaflet';
 import type { LL, LocalFrame } from './geo';
-import type { PlanResult, Pt } from './planner';
+import type { Grid, Pt, Step } from './planner';
 import type { SiteState } from './store';
 
-export type Tool = 'area' | 'nogo' | 'hub' | 'dock' | 'throw' | null;
+export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'throw' | null;
 
 export interface MapHandlers {
 	click(ll: LL): void;
@@ -12,8 +12,10 @@ export interface MapHandlers {
 	vertexInserted(poly: number, i: number, ll: LL): void;
 	edgeToggled(i: number): void;
 	holeDeleted(i: number): void;
-	hubMoved(ll: LL, done: boolean): void;
 	dockMoved(ll: LL, done: boolean): void;
+	areaSelected(id: string): void;
+	pathVertexMoved(id: string, i: number, ll: LL, done: boolean): void;
+	pathVertexDeleted(id: string, i: number): void;
 	draftClosed(): void;
 }
 
@@ -29,7 +31,7 @@ export class MapView {
 	private gThrow: Leaflet.LayerGroup;
 	private gSpin: Leaflet.LayerGroup;
 	private gBot: Leaflet.LayerGroup;
-	private cov: Leaflet.ImageOverlay | null = null;
+	private cov: Leaflet.LayerGroup | null = null;
 	dragging = false;
 	tilesFailed = false;
 	onTiles: (ok: boolean) => void = () => {};
@@ -77,27 +79,44 @@ export class MapView {
 		const { L, h } = this;
 		this.gShape.clearLayers();
 		if (!this.dragging) this.gEdit.clearLayers();
-		const el = this.map.getContainer();
-		el.style.cursor = tool && tool !== 'throw' ? 'crosshair' : '';
-		if (S.outer.length >= 3) {
-			L.polygon(S.outer, { color: C.ice, weight: 2, fillOpacity: 0.06, interactive: false }).addTo(this.gShape);
-			S.outer.forEach((p, i) => {
-				const q = S.outer[(i + 1) % S.outer.length];
-				if (S.throwEdges.includes(i)) L.polyline([p, q], { color: C.ok, weight: 7, opacity: 0.9, interactive: false }).addTo(this.gShape);
-				if (tool === 'throw' && !this.dragging)
+		this.map.getContainer().style.cursor = tool && tool !== 'throw' ? 'crosshair' : '';
+		const active = S.areas.find((a) => a.id === S.activeArea) ?? null;
+		for (const a of S.areas) {
+			if (a.outer.length < 3) continue;
+			const on = a === active;
+			const poly = L.polygon(a.outer, { color: on ? C.ice : '#8fb3c6', weight: on ? 3 : 2, fillOpacity: on ? 0.08 : 0.04, dashArray: on ? undefined : '6 4' }).addTo(this.gShape);
+			poly.bindTooltip(a.name, { sticky: true });
+			poly.on('click', (e: Leaflet.LeafletMouseEvent) => {
+				if (tool) return; // drawing: let the map take the click
+				L.DomEvent.stopPropagation(e);
+				h.areaSelected(a.id);
+			});
+			a.outer.forEach((p, i) => {
+				const q = a.outer[(i + 1) % a.outer.length];
+				if (a.throwEdges.includes(i)) L.polyline([p, q], { color: C.ok, weight: 7, opacity: 0.9, interactive: false }).addTo(this.gShape);
+				if (on && tool === 'throw' && !this.dragging)
 					L.polyline([p, q], { color: '#fff', weight: 22, opacity: 0.01 })
 						.addTo(this.gEdit)
-						.on('click', () => h.edgeToggled(i));
+						.on('click', (e: Leaflet.LeafletMouseEvent) => {
+							L.DomEvent.stopPropagation(e);
+							h.edgeToggled(i);
+						});
+			});
+			a.holes.forEach((hole, hi) => {
+				L.polygon(hole, { color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.25 })
+					.addTo(this.gShape)
+					.on('contextmenu', () => on && h.holeDeleted(hi));
 			});
 		}
-		S.holes.forEach((hole, hi) => {
-			L.polygon(hole, { color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.25 })
-				.addTo(this.gShape)
-				.on('contextmenu', () => h.holeDeleted(hi));
-		});
+		// pathways
+		for (const pth of S.paths) {
+			if (pth.pts.length < 2) continue;
+			L.polyline(pth.pts, { color: '#ffd166', weight: 6, opacity: 0.85, dashArray: '1 9', lineCap: 'round', interactive: false }).addTo(this.gShape);
+			L.polyline(pth.pts, { color: '#ffd166', weight: 2, opacity: 0.9 }).bindTooltip(pth.name, { sticky: true }).addTo(this.gShape);
+		}
 		if (this.dragging) return;
-		if (!tool) {
-			[S.outer, ...S.holes].forEach((arr, k) => {
+		if (!tool && active) {
+			[active.outer, ...active.holes].forEach((arr, k) => {
 				const poly = k - 1;
 				if (arr.length < 3) return;
 				arr.forEach((p, i) => {
@@ -121,16 +140,32 @@ export class MapView {
 				});
 			});
 		}
+		if (!tool)
+			for (const pth of S.paths)
+				pth.pts.forEach((p, i) => {
+					const m = L.marker(p, { icon: this.icon('pvtx', 14), draggable: true }).addTo(this.gEdit);
+					m.on('dragstart', () => (this.dragging = true));
+					m.on('drag', () => {
+						const ll = m.getLatLng();
+						h.pathVertexMoved(pth.id, i, [ll.lat, ll.lng], false);
+					});
+					m.on('dragend', () => {
+						this.dragging = false;
+						const ll = m.getLatLng();
+						h.pathVertexMoved(pth.id, i, [ll.lat, ll.lng], true);
+					});
+					m.on('contextmenu', () => h.pathVertexDeleted(pth.id, i));
+				});
 		if (draft.length) {
-			L.polyline(draft, { color: tool === 'nogo' ? C.bad : C.plow, weight: 2, dashArray: '6 4' }).addTo(this.gEdit);
+			const color = tool === 'nogo' ? C.bad : tool === 'path' ? '#ffd166' : C.plow;
+			L.polyline(draft, { color, weight: 2, dashArray: '6 4' }).addTo(this.gEdit);
 			draft.forEach((p, i) =>
 				L.marker(p, { icon: this.icon('vtx', 14) })
 					.addTo(this.gEdit)
-					.on('click', () => i === 0 && h.draftClosed())
+					.on('click', () => i === 0 && tool !== 'path' && h.draftClosed())
 			);
 		}
 		if (S.dock) {
-			if (S.hub) L.polyline([S.dock, S.hub], { color: C.ice, weight: 3, dashArray: '2 6', interactive: false }).addTo(this.gEdit);
 			const dm = L.marker(S.dock, { icon: this.icon('dock', 22), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
 			dm.bindTooltip('Dock');
 			dm.on('dragstart', () => (this.dragging = true));
@@ -144,23 +179,9 @@ export class MapView {
 				h.dockMoved([ll.lat, ll.lng], true);
 			});
 		}
-		if (S.hub) {
-			const m = L.marker(S.hub, { icon: this.icon('hubi', 20), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
-			m.bindTooltip('Entry point');
-			m.on('dragstart', () => (this.dragging = true));
-			m.on('drag', () => {
-				const ll = m.getLatLng();
-				h.hubMoved([ll.lat, ll.lng], false);
-			});
-			m.on('dragend', () => {
-				this.dragging = false;
-				const ll = m.getLatLng();
-				h.hubMoved([ll.lat, ll.lng], true);
-			});
-		}
 	}
 
-	drawPlan(r: PlanResult | null, F: LocalFrame | null, showCov: boolean, showThrow: boolean) {
+	drawPlan(r: { steps: Step[]; grids: Grid[] } | null, F: LocalFrame | null, showCov: boolean, showThrow: boolean) {
 		const { L } = this;
 		this.gPath.clearLayers();
 		this.gThrow.clearLayers();
@@ -170,24 +191,25 @@ export class MapView {
 			this.cov = null;
 		}
 		if (!r || !F) return;
-		const g = r.grid,
-			cv = document.createElement('canvas');
-		cv.width = g.nx;
-		cv.height = g.ny;
-		const cx = cv.getContext('2d')!,
-			im = cx.createImageData(g.nx, g.ny);
-		for (let j = 0; j < g.ny; j++)
-			for (let i = 0; i < g.nx; i++) {
-				const k = j * g.nx + i;
-				if (!g.ins[k]) continue;
-				const o = ((g.ny - 1 - j) * g.nx + i) * 4;
-				const px = g.clr[k] >= 0 ? [200, 235, 255, 60] : [255, 40, 60, 175];
-				im.data.set(px, o);
-			}
-		cx.putImageData(im, 0, 0);
-		const sw = F.toLL([g.x0, g.y0]),
-			ne = F.toLL([g.x0 + g.nx * g.cell, g.y0 + g.ny * g.cell]);
-		this.cov = L.imageOverlay(cv.toDataURL(), [sw, ne], { interactive: false, className: 'cov' });
+		this.cov = L.layerGroup();
+		for (const g of r.grids) {
+			const cv = document.createElement('canvas');
+			cv.width = g.nx;
+			cv.height = g.ny;
+			const cx = cv.getContext('2d')!,
+				im = cx.createImageData(g.nx, g.ny);
+			for (let j = 0; j < g.ny; j++)
+				for (let i = 0; i < g.nx; i++) {
+					const k = j * g.nx + i;
+					if (!g.ins[k]) continue;
+					const o = ((g.ny - 1 - j) * g.nx + i) * 4;
+					im.data.set(g.clr[k] >= 0 ? [200, 235, 255, 60] : [255, 40, 60, 175], o);
+				}
+			cx.putImageData(im, 0, 0);
+			const sw = F.toLL([g.x0, g.y0]),
+				ne = F.toLL([g.x0 + g.nx * g.cell, g.y0 + g.ny * g.cell]);
+			L.imageOverlay(cv.toDataURL(), [sw, ne], { interactive: false, className: 'cov' }).addTo(this.cov);
+		}
 		if (showCov) this.cov.addTo(this.map);
 
 		const ll = (pts: Pt[]) => pts.map(F.toLL);
@@ -249,7 +271,8 @@ export class MapView {
 	}
 
 	fit(S: SiteState) {
-		if (S.outer.length >= 3) this.map.fitBounds(this.L.polygon(S.outer).getBounds(), { padding: [30, 30], maxZoom: 21 });
-		else if (S.hub) this.map.setView(S.hub, 19);
+		const pts: LL[] = [...S.areas.flatMap((a) => a.outer), ...S.paths.flatMap((p) => p.pts), ...(S.dock ? [S.dock] : [])];
+		if (pts.length >= 2) this.map.fitBounds(this.L.latLngBounds(pts), { padding: [30, 30], maxZoom: 21 });
+		else if (pts.length) this.map.setView(pts[0], 19);
 	}
 }

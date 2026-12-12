@@ -1,18 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import 'leaflet/dist/leaflet.css';
-	import { plan, FT, IN, DEFAULTS, polyLen, type PlanResult, type Pt, type Step } from '../lib/planner';
+	import { FT, IN, DEFAULTS, polyLen, inside, type Pt, type Step } from '../lib/planner';
+	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
 	import { SnowFx, type Throw, type PlowSeg } from '../lib/snowfx';
-	import { PDEF, emptySite, normalise, loadLast, saveLast, hadLast, listSites, writeSites, type Params, type SiteState, type SavedSite } from '../lib/store';
+	import { PDEF, emptySite, normalise, loadLast, saveLast, hadLast, listSites, writeSites, uid, type Params, type SiteState, type SavedSite, type AreaState } from '../lib/store';
 
 	let S = $state<SiteState>(emptySite());
 	let tool = $state<Tool>(null);
 	let draft = $state<LL[]>([]);
-	let result = $state.raw<PlanResult | null>(null);
+	let result = $state.raw<RunResult | null>(null);
 	let error = $state('');
-	let hint = $state('Pick “Draw area”, then tap the corners of the area on the map.');
+	let hint = $state('Pick “New area”, then tap the corners of the area on the map.');
 	let showCov = $state(true);
 	let showThrow = $state(false);
 	let sites = $state<SavedSite[]>([]);
@@ -30,25 +31,28 @@
 	let frame: LocalFrame | null = null;
 
 	const p = $derived<Params>({ ...PDEF, ...S.params });
+	const active = $derived(S.areas.find((a) => a.id === S.activeArea) ?? null);
+	const activeRun = $derived(S.runs.find((r) => r.id === S.activeRun) ?? null);
+	const runIds = $derived(activeRun ? activeRun.areaIds.filter((id) => S.areas.some((a) => a.id === id)) : S.areas.map((a) => a.id));
 
 	const HINT: Record<string, string> = {
-		area: 'Tap each corner of the area. Tap the first point or press Finish to close it.',
-		nogo: 'Tap the corners of an obstacle to avoid. Right-click or long-press a no-go zone to delete it.',
-		hub: 'Tap just inside the area where the dock path comes in. You can drag it later.',
-		dock: 'Tap where the charging dock is, usually outside the area. The machine drives in from it in a straight line.',
-		throw: 'Tap the edges where snow may be thrown out (green). Tap again to remove.',
-		none: 'Drag white corners to adjust. Tap a small dot to add a corner. Right-click or long-press a corner to delete it.'
+		area: 'Tap each corner of the new area. Tap the first point or press Finish to close it.',
+		nogo: 'Tap the corners of an obstacle inside the selected area. Right-click or long-press a no-go zone to delete it.',
+		dock: 'Tap where the charging dock is. Only one area is reached straight from the dock; the rest by pathways.',
+		path: 'Start a pathway at the dock or inside a cleared area, tap the bends, and end it inside the next area. Press Finish when done.',
+		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
+		none: 'Tap an area to select it. Drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
 	};
 
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
-		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow uses at least this radius.' },
+		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
 		{ k: 'ribAngle', label: 'Branch angle off a spine', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Smaller = gentler branching, longer drives.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
 		{ k: 'margin', label: 'Stop short of edges by', unit: 'in', min: 0, max: 24, step: 1 },
 		{ k: 'throwDist', label: 'Snow throw distance', unit: 'ft', min: 3, max: 50, step: 1 },
-		{ k: 'extra', label: 'Most spines and branches to add', unit: '', min: 1, max: 80, step: 1, note: 'They are added automatically wherever snow is left.' }
+		{ k: 'extra', label: 'Most spines and branches per area', unit: '', min: 1, max: 80, step: 1, note: 'They are added automatically wherever snow is left.' }
 	];
 
 	function setParam(k: keyof Params, v: number | string | boolean) {
@@ -56,31 +60,61 @@
 		changed();
 	}
 
+	// distance in metres between two lat/lngs
+	const metres = (a: LL, b: LL) => Math.hypot((a[1] - b[1]) * 111320 * Math.cos((a[0] * Math.PI) / 180), (a[0] - b[0]) * 110574);
+
 	// ---------- drawing ----------
-	function commitDraft() {
-		if (draft.length >= 3) {
-			if (tool === 'area') {
-				S.outer = draft;
-				S.throwEdges = [];
-			} else if (tool === 'nogo') S.holes = [...S.holes, draft];
+	function nextName(prefix: string, names: string[]) {
+		let n = names.length + 1;
+		while (names.includes(`${prefix} ${n}`)) n++;
+		return `${prefix} ${n}`;
+	}
+	function commitDraft(): string | null {
+		let made: string | null = null;
+		if (tool === 'area' && draft.length >= 3) {
+			const id = uid();
+			S.areas = [...S.areas, { id, name: nextName('Area', S.areas.map((a) => a.name)), outer: draft, holes: [], throwEdges: [] }];
+			S.activeArea = id;
+			// a new area joins the run being edited
+			if (activeRun) activeRun.areaIds = [...activeRun.areaIds, id];
+			made = 'area';
+		} else if (tool === 'nogo' && draft.length >= 3 && active) {
+			active.holes = [...active.holes, draft];
+			made = 'nogo';
+		} else if (tool === 'path' && draft.length >= 2) {
+			S.paths = [...S.paths, { id: uid(), name: nextName('Path', S.paths.map((x) => x.name)), pts: draft }];
+			made = 'path';
 		}
 		draft = [];
+		return made;
 	}
 	function setTool(t: Tool, force = false) {
 		if (draft.length) {
 			commitDraft();
 			changed();
 		}
+		if (t === 'nogo' || t === 'throw') {
+			if (!active) {
+				hint = 'Select an area first: tap it on the map or in the list.';
+				return;
+			}
+		}
 		tool = force ? t : tool === t ? null : t;
 		hint = HINT[tool ?? 'none'];
 		redrawShape();
 	}
 	function finish() {
-		const t = tool;
-		commitDraft();
-		setTool(t === 'area' && !S.dock ? 'dock' : t === 'area' && !S.hub ? 'hub' : null, true);
+		const made = commitDraft();
 		changed();
+		if (made === 'area' && !S.dock) {
+			setTool('dock', true);
+			hint = 'Now tap where the charging dock is. ' + HINT.dock;
+		} else if (made === 'area' && !reachesArea(S.activeArea!)) {
+			setTool('path', true);
+			hint = 'Now draw a pathway into the new area, from the dock or from an area that already has one. ' + HINT.path;
+		} else setTool(null, true);
 	}
+	const minDraft = $derived(tool === 'path' ? 2 : 3);
 	function undoPoint() {
 		draft = draft.slice(0, -1);
 		redrawShape();
@@ -97,7 +131,59 @@
 		draft = [];
 		changed();
 	}
-	const polyOf = (poly: number) => (poly < 0 ? S.outer : S.holes[poly]);
+	const polyOf = (poly: number) => (poly < 0 ? active!.outer : active!.holes[poly]);
+
+	// ---------- areas, pathways, runs ----------
+	/** which area a point is in; a pathway end just short of an area counts, as the planner carries it on in */
+	function areaAt(ll: LL, before?: LL): AreaState | null {
+		const shapes = S.areas.filter((a) => a.outer.length >= 3);
+		if (!shapes.length) return null;
+		const f = new LocalFrame(shapes[0].outer as LL[]);
+		const xy = shapes.map((a) => ({ a, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)) }));
+		let q = f.toXY(ll);
+		if (before) q = extendInto([f.toXY(before), q], xy).at(-1)!;
+		return xy.find((s) => inside(q, s))?.a ?? null;
+	}
+	const endOf = (x: { pts: LL[] }) => areaAt(x.pts[x.pts.length - 1], x.pts[x.pts.length - 2]);
+	function endName(x: { pts: LL[] }, start: boolean) {
+		const ll = start ? x.pts[0] : x.pts[x.pts.length - 1];
+		if (start && S.dock && metres(ll, S.dock) < 3) return 'Dock';
+		return (start ? areaAt(ll) : endOf(x))?.name ?? (S.dock && metres(ll, S.dock) < 3 ? 'Dock' : 'nowhere');
+	}
+	/** true when some pathway ends in (or starts in) this area */
+	function reachesArea(id: string) {
+		return S.paths.some((x) => x.pts.length >= 2 && (areaAt(x.pts[0])?.id === id || endOf(x)?.id === id));
+	}
+	function selectArea(id: string) {
+		S.activeArea = id;
+		changed(false);
+	}
+	function deleteArea(id: string) {
+		S.areas = S.areas.filter((a) => a.id !== id);
+		for (const r of S.runs) r.areaIds = r.areaIds.filter((x) => x !== id);
+		if (S.activeArea === id) S.activeArea = S.areas[0]?.id ?? null;
+		changed();
+	}
+	function deletePath(id: string) {
+		S.paths = S.paths.filter((x) => x.id !== id);
+		changed();
+	}
+	function newRun() {
+		const id = uid();
+		S.runs = [...S.runs, { id, name: nextName('Run', S.runs.map((r) => r.name)), areaIds: S.areas.map((a) => a.id) }];
+		S.activeRun = id;
+		changed();
+	}
+	function deleteRun() {
+		S.runs = S.runs.filter((r) => r.id !== S.activeRun);
+		S.activeRun = null;
+		changed();
+	}
+	function toggleRunArea(id: string, on: boolean) {
+		if (!activeRun) return;
+		activeRun.areaIds = on ? [...activeRun.areaIds, id] : activeRun.areaIds.filter((x) => x !== id);
+		changed();
+	}
 
 	// ---------- planning ----------
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -106,10 +192,10 @@
 		busy = true;
 		timer = setTimeout(replan, fast ? 120 : 200);
 	}
-	function changed() {
+	function changed(plan = true) {
 		saveLast($state.snapshot(S) as SiteState);
 		redrawShape();
-		schedule();
+		if (plan) schedule();
 	}
 	function redrawShape() {
 		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[]);
@@ -127,35 +213,46 @@
 			spinFallback: p.spinFallback
 		};
 	}
+	function clearPlan() {
+		frame = null;
+		mv?.drawPlan(null, null, showCov, showThrow);
+		mv?.drawBot(null, 0, null, 0, 0, 0);
+		fx?.set([], null);
+		fx?.draw(0, 1);
+	}
 	function replan() {
 		busy = false;
 		stop();
 		result = null;
 		error = '';
-		if (S.outer.length < 3 || !S.hub) {
-			frame = null;
+		const areas = S.areas.filter((a) => a.outer.length >= 3);
+		if (!areas.length) return clearPlan();
+		const all: LL[] = [...areas.flatMap((a) => a.outer), ...(S.dock ? [S.dock] : [])] as LL[];
+		const f = new LocalFrame(all);
+		frame = f;
+		let r: RunResult;
+		try {
+			r = buildRun(
+				areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+				S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
+				S.dock ? f.toXY(S.dock as LL) : null,
+				runIds,
+				opts(),
+				{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
+			);
+		} catch (e) {
+			console.error(e);
+			error = `The planner hit a problem (${e instanceof Error ? e.message : String(e)}). Try moving a pathway end a little.`;
+			return clearPlan();
+		}
+		result = r;
+		if (!r.steps.length) {
 			mv?.drawPlan(null, null, showCov, showThrow);
 			mv?.drawBot(null, 0, null, 0, 0, 0);
 			fx?.set([], null);
 			fx?.draw(0, 1);
 			return;
 		}
-		const f = new LocalFrame(S.outer as LL[]);
-		frame = f;
-		const area = { outer: S.outer.map(f.toXY), holes: S.holes.map((h) => h.map(f.toXY)), throwEdges: [...S.throwEdges] };
-		let r: ReturnType<typeof plan>;
-		try {
-			r = plan(area, f.toXY(S.hub as LL), opts(), S.dock ? f.toXY(S.dock as LL) : null);
-		} catch (e) {
-			console.error(e);
-			r = { error: `The planner hit a problem with this shape (${e instanceof Error ? e.message : String(e)}). Try moving the entry point a little.` };
-		}
-		if ('error' in r) {
-			error = r.error;
-			mv?.drawPlan(null, null, showCov, showThrow);
-			return;
-		}
-		result = r;
 		mv?.drawPlan(r, f, showCov, showThrow);
 		buildTimeline();
 	}
@@ -222,7 +319,8 @@
 		fx?.set(out, frame);
 		const segs: PlowSeg[] = TL.filter((e) => !e.pivot && result!.steps[e.si].kind === 'plow').map((e) => ({ t0: e.t0, t1: e.t1, a: e.a!, b: e.b! }));
 		const f = frame!;
-		fx?.setPlan(S.outer.map(f.toXY), S.holes.map((h) => h.map(f.toXY)), segs, DEFAULTS.width);
+		const shapes = S.areas.filter((a) => runIds.includes(a.id) && a.outer.length >= 3).map((a) => ({ outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)) }));
+		fx?.setPlan(shapes, segs, DEFAULTS.width);
 	}
 
 	function poseAt(t: number) {
@@ -240,7 +338,7 @@
 		return { p: [e.a![0] + (e.b![0] - e.a![0]) * f, e.a![1] + (e.b![1] - e.a![1]) * f] as Pt, h: e.h!, si: e.si };
 	}
 	function showPose() {
-		if (!result || !TL.length) {
+		if (!result || !result.steps.length || !TL.length) {
 			stepText = '';
 			mv?.drawBot(null, 0, null, 0, 0, 0);
 			fx?.set([], null);
@@ -298,8 +396,8 @@
 
 	// ---------- saves ----------
 	function save() {
-		if (S.outer.length < 3) return (hint = 'Draw an area before saving.');
-		const name = siteName.trim() || `Area ${new Date().toLocaleString()}`;
+		if (!S.areas.length) return (hint = 'Draw an area before saving.');
+		const name = siteName.trim() || `Site ${new Date().toLocaleString()}`;
 		const l = listSites(),
 			i = l.findIndex((s) => s.name === name);
 		const rec: SavedSite = { name, saved: Date.now(), data: $state.snapshot(S) as SiteState };
@@ -343,7 +441,7 @@
 			if (!Array.isArray(arr)) throw new Error('not a list');
 			const l = listSites();
 			for (const s of arr)
-				if (s?.name && Array.isArray(s?.data?.outer)) {
+				if (s?.name && (Array.isArray(s?.data?.outer) || Array.isArray(s?.data?.areas))) {
 					const i = l.findIndex((x) => x.name === s.name);
 					if (i >= 0) l[i] = s;
 					else l.push(s);
@@ -356,7 +454,7 @@
 		}
 	}
 	function exportGeo() {
-		if (!result || !frame) return;
+		if (!result?.steps.length || !frame) return;
 		const f = frame;
 		const ll = (pt: Pt) => {
 			const q = f.toLL(pt);
@@ -373,7 +471,7 @@
 		download('snowblower-path.geojson', JSON.stringify(fc), 'application/geo+json');
 	}
 	function passList() {
-		if (!result || !frame) return;
+		if (!result?.steps.length || !frame) return;
 		const f = frame;
 		const brg = (a: Pt, b: Pt) => (((90 - (Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI) % 360) + 360) % 360;
 		io = result.steps
@@ -417,14 +515,15 @@
 		}
 	}
 
-	const throwLabel = $derived(S.throwEdges.length ? 'of the snow thrown over a throw line' : 'of the snow thrown out over an edge');
+	const throwLabel = $derived(S.areas.some((a) => a.throwEdges.length) ? 'of the snow thrown over a throw line' : 'of the snow thrown out over an edge');
 	const fmtFt = (m: number) => `${Math.round(m / FT).toLocaleString()} ft`;
 	const stats = $derived.by(() => {
-		if (!result) return [];
+		if (!result?.steps.length) return [];
 		const s = result.stats;
 		return [
-			[`${(s.coverage * 100).toFixed(1)}%`, 'of the area cleared'],
+			[`${(s.coverage * 100).toFixed(1)}%`, result.areas.length > 1 ? `cleared over ${result.areas.length} areas` : 'of the area cleared'],
 			[`${Math.round(s.areaM2 / (FT * FT)).toLocaleString()} sq ft`, 'area'],
+			...(s.pathD > 0 ? [[fmtFt(s.pathD), 'of pathways plowed']] : []),
 			[fmtFt(s.plowD), 'plowing forward'],
 			[fmtFt(s.revD), 'backing up on cleared snow'],
 			[fmtFt(s.trD), 'driving on cleared snow'],
@@ -443,20 +542,21 @@
 			if (cancelled) return;
 			mv = new MapView(mapEl, L, {
 				click(ll) {
-					if (tool === 'area' || tool === 'nogo') {
+					if (tool === 'area' || tool === 'nogo' || tool === 'path') {
+						// a pathway's first point snaps to the dock when it is close
+						if (tool === 'path' && !draft.length && S.dock && metres(ll, S.dock) < 4) ll = [...S.dock] as LL;
 						draft = [...draft, ll];
 						redrawShape();
-					} else if (tool === 'hub') {
-						S.hub = ll;
-						setTool(null, true);
-						changed();
 					} else if (tool === 'dock') {
 						S.dock = ll;
-						setTool(S.hub ? null : 'hub', true);
+						setTool(S.paths.length ? null : 'path', true);
+						if ((tool as Tool) === 'path') hint = 'Now draw the pathway from the dock into the first area. ' + HINT.path;
 						changed();
 					}
 				},
+				areaSelected: selectArea,
 				vertexMoved(poly, i, ll, done) {
+					if (!active) return;
 					polyOf(poly)[i] = ll;
 					if (done) changed();
 					else {
@@ -465,40 +565,58 @@
 					}
 				},
 				vertexDeleted(poly, i) {
+					if (!active) return;
 					const arr = polyOf(poly);
 					if (arr.length <= 3) return;
 					arr.splice(i, 1);
 					if (poly < 0) {
 						const n = arr.length + 1;
-						S.throwEdges = S.throwEdges.filter((e) => e !== i && e !== (i - 1 + n) % n).map((e) => (e > i ? e - 1 : e));
+						active.throwEdges = active.throwEdges.filter((e) => e !== i && e !== (i - 1 + n) % n).map((e) => (e > i ? e - 1 : e));
 					}
 					changed();
 				},
 				vertexInserted(poly, i, ll) {
+					if (!active) return;
 					polyOf(poly).splice(i + 1, 0, ll);
-					if (poly < 0) S.throwEdges = S.throwEdges.flatMap((e) => (e < i ? [e] : e === i ? [i, i + 1] : [e + 1]));
+					if (poly < 0) active.throwEdges = active.throwEdges.flatMap((e) => (e < i ? [e] : e === i ? [i, i + 1] : [e + 1]));
 					changed();
 				},
 				edgeToggled(i) {
-					S.throwEdges = S.throwEdges.includes(i) ? S.throwEdges.filter((e) => e !== i) : [...S.throwEdges, i];
+					if (!active) return;
+					active.throwEdges = active.throwEdges.includes(i) ? active.throwEdges.filter((e) => e !== i) : [...active.throwEdges, i];
 					changed();
 				},
 				holeDeleted(i) {
-					S.holes = S.holes.filter((_, k) => k !== i);
+					if (!active) return;
+					active.holes = active.holes.filter((_, k) => k !== i);
 					changed();
 				},
 				dockMoved(ll, done) {
+					// pathway points sitting on the dock move with it
+					const old = S.dock;
 					S.dock = ll;
+					if (old) for (const x of S.paths) if (x.pts.length && metres(x.pts[0], old) < 0.05) x.pts[0] = ll;
 					if (done) changed();
 					else {
 						redrawShape();
 						schedule(true);
 					}
 				},
-				hubMoved(ll, done) {
-					S.hub = ll;
+				pathVertexMoved(id, i, ll, done) {
+					const x = S.paths.find((q) => q.id === id);
+					if (!x) return;
+					x.pts[i] = ll;
 					if (done) changed();
-					else schedule(true);
+					else {
+						redrawShape();
+						schedule(true);
+					}
+				},
+				pathVertexDeleted(id, i) {
+					const x = S.paths.find((q) => q.id === id);
+					if (!x || x.pts.length <= 2) return;
+					x.pts.splice(i, 1);
+					changed();
 				},
 				draftClosed: finish
 			});
@@ -511,7 +629,7 @@
 			S = loadLast();
 			sites = listSites();
 			changed();
-			if (S.outer.length >= 3) mv.fit($state.snapshot(S) as SiteState);
+			if (S.areas.length) mv.fit($state.snapshot(S) as SiteState);
 			else if (fresh) locate();
 		})();
 		return () => {
@@ -552,26 +670,77 @@
 		</div>
 		<div class="row"><button onclick={locate}>Use my location</button></div>
 
-		<h2>2. Draw</h2>
+		<h2>2. Draw areas and pathways</h2>
 		<div class="row">
-			<button class:on={tool === 'area'} onclick={() => setTool('area')}>Draw area</button>
-			<button class:on={tool === 'nogo'} onclick={() => setTool('nogo')}>Add no-go zone</button>
+			<button class:on={tool === 'area'} onclick={() => setTool('area')}>New area</button>
+			<button class:on={tool === 'dock'} onclick={() => setTool('dock')}>{S.dock ? 'Move dock' : 'Set dock'}</button>
 		</div>
 		<div class="row">
-			<button class:on={tool === 'dock'} onclick={() => setTool('dock')}>Set dock</button>
-			<button class:on={tool === 'hub'} onclick={() => setTool('hub')}>Set entry</button>
+			<button class:on={tool === 'path'} onclick={() => setTool('path')}>New pathway</button>
+			<button class:on={tool === 'nogo'} onclick={() => setTool('nogo')} disabled={!active}>No-go zone</button>
 		</div>
 		<div class="row">
-			<button class:on={tool === 'throw'} onclick={() => setTool('throw')}>Throw edges</button>
+			<button class:on={tool === 'throw'} onclick={() => setTool('throw')} disabled={!active}>Throw edges</button>
 		</div>
 		<div class="row">
-			<button onclick={finish} disabled={draft.length < 3}>Finish</button>
+			<button onclick={finish} disabled={draft.length < minDraft}>Finish</button>
 			<button onclick={undoPoint} disabled={!draft.length}>Undo point</button>
 			<button onclick={clearAll}>{clearArmed ? 'Tap again to clear' : 'Clear all'}</button>
 		</div>
 		<p class="hint">{hint}</p>
 
-		<h2>3. Pattern</h2>
+		<h3>Areas</h3>
+		<ul class="items">
+			{#each S.areas as a (a.id)}
+				<li class:on={a.id === S.activeArea}>
+					<input type="radio" name="area" checked={a.id === S.activeArea} onchange={() => selectArea(a.id)} aria-label={'Select ' + a.name} />
+					<input type="text" value={a.name} onchange={(e) => { a.name = (e.currentTarget as HTMLInputElement).value.trim() || a.name; changed(); }} aria-label="Area name" />
+					{#if !reachesArea(a.id)}<span class="tag bad" title="No pathway goes into this area">no pathway</span>{/if}
+					<button class="x" onclick={() => deleteArea(a.id)} aria-label={'Delete ' + a.name}>✕</button>
+				</li>
+			{:else}
+				<li class="hint">No areas yet.</li>
+			{/each}
+		</ul>
+		<h3>Pathways</h3>
+		<ul class="items">
+			{#each S.paths as x (x.id)}
+				<li>
+					<input type="text" value={x.name} onchange={(e) => { x.name = (e.currentTarget as HTMLInputElement).value.trim() || x.name; changed(); }} aria-label="Pathway name" />
+					<span class="tag">{endName(x, true)} → {endName(x, false)}</span>
+					<button class="x" onclick={() => deletePath(x.id)} aria-label={'Delete ' + x.name}>✕</button>
+				</li>
+			{:else}
+				<li class="hint">No pathways yet. The first one goes from the dock into an area.</li>
+			{/each}
+		</ul>
+
+		<h2>3. Run</h2>
+		<div class="row">
+			<select value={S.activeRun ?? ''} onchange={(e) => { S.activeRun = (e.currentTarget as HTMLSelectElement).value || null; changed(); }} aria-label="Run">
+				<option value="">All areas</option>
+				{#each S.runs as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+			</select>
+			<button onclick={newRun}>New run</button>
+		</div>
+		{#if activeRun}
+			<div class="row">
+				<input type="text" value={activeRun.name} onchange={(e) => { activeRun.name = (e.currentTarget as HTMLInputElement).value.trim() || activeRun.name; changed(false); }} aria-label="Run name" />
+				<button onclick={deleteRun}>Delete run</button>
+			</div>
+			{#each S.areas as a (a.id)}
+				<label class="check"><input type="checkbox" checked={activeRun.areaIds.includes(a.id)} onchange={(e) => toggleRunArea(a.id, (e.currentTarget as HTMLInputElement).checked)} /> {a.name}</label>
+			{/each}
+		{/if}
+		{#if result?.unreached.length}
+			<div class="warn">
+				No pathway gets to {result.unreached.map((n) => `“${n}”`).join(', ')}. Draw one from the dock or from another area in this run.
+				<div class="row"><button class="primary" onclick={() => setTool('path', true)}>Draw a pathway</button></div>
+			</div>
+		{/if}
+		<p class="hint">The robot clears one area at a time. It leaves the dock along its pathway, clears that area, then plows each pathway onward, farthest branch first, and comes home by backing up along pathways it has already plowed.</p>
+
+		<h2>4. Pattern</h2>
 		<div class="seg" role="radiogroup" aria-label="Pattern">
 			<button role="radio" aria-checked={p.mode === 'curves'} class:on={p.mode === 'curves'} onclick={() => setParam('mode', 'curves')}>
 				<b>Gentle curves</b><span>Spines from the turning pad with branching ribs on gentle arcs.</span>
@@ -595,15 +764,21 @@
 			</div>
 		{/each}
 
-		<h2>4. Result {#if busy}<span class="busy">updating…</span>{/if}</h2>
+		<h2>5. Result {#if busy}<span class="busy">updating…</span>{/if}</h2>
 		{#if error}<div class="warn">{error}</div>{/if}
-		{#if !result && !error}<p class="hint">{S.outer.length < 3 ? 'Draw an area to see a path.' : 'Set the entry point to see a path.'}</p>{/if}
+		{#if !result?.steps.length && !error}<p class="hint">{!S.areas.length ? 'Draw an area to see a path.' : !S.dock ? 'Set the dock to see a path.' : 'Draw a pathway from the dock into an area to see a path.'}</p>{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
 		</div>
-		{#each result?.warnings ?? [] as w (w)}<div class="warn">{w}</div>{/each}
+		{#if (result?.areas.length ?? 0) > 1}
+			<ul class="items">
+				{#each result!.areas as a (a.id)}<li><span>{a.name}</span><span class="tag">{a.error ? 'not planned' : `${(a.coverage * 100).toFixed(1)}% cleared`}</span></li>{/each}
+			</ul>
+		{/if}
+		{#each (result?.warnings ?? []).filter((w) => !w.startsWith('No pathway reaches')) as w (w)}<div class="warn">{w}</div>{/each}
 		<div class="legend">
 			<div><i style="border-color:var(--plow)"></i>Plow forward on fresh snow</div>
+			<div><i style="border-color:#ffd166;border-top-style:dotted"></i>Pathway you drew</div>
 			<div><i style="border-color:var(--rev);border-top-style:dashed"></i>Back up on just-cleared snow</div>
 			<div><i style="border-color:var(--tr);border-top-width:2px"></i>Drive forward on cleared snow</div>
 			<div><i class="dot"></i>Spin on cleared corridor (red = not clear yet)</div>
@@ -613,11 +788,11 @@
 		<label class="check"><input type="checkbox" bind:checked={showCov} /> Show cleared and missed ground</label>
 		<label class="check"><input type="checkbox" bind:checked={showThrow} /> Show throw ticks</label>
 
-		<h2>5. Watch it run</h2>
+		<h2>6. Watch it run</h2>
 		<div class="row">
-			<button onclick={togglePlay} disabled={!result}>{playing ? 'Pause' : 'Play'}</button>
-			<button onclick={() => jump(-1)} disabled={!result}>◀ Step</button>
-			<button onclick={() => jump(1)} disabled={!result}>Step ▶</button>
+			<button onclick={togglePlay} disabled={!result?.steps.length}>{playing ? 'Pause' : 'Play'}</button>
+			<button onclick={() => jump(-1)} disabled={!result?.steps.length}>◀ Step</button>
+			<button onclick={() => jump(1)} disabled={!result?.steps.length}>Step ▶</button>
 		</div>
 		<div class="sl">
 			<label for="spd">Playback speed</label><output>{speed}×</output>
@@ -638,10 +813,10 @@
 		/>
 		<label class="check"><input type="checkbox" bind:checked={showSnow} onchange={showPose} /> Show thrown snow and the piles it leaves</label>
 		<p class="hint">While playing, the area shows as snow. Ground disappears from it as it is plowed, and orange lines show the passes still to come. Rewind to the start to see the whole plan again.</p>
-		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!result}>Back to the whole plan</button></div>
+		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!result?.steps.length}>Back to the whole plan</button></div>
 		<p class="step">{stepText}</p>
 
-		<h2>6. Save</h2>
+		<h2>7. Save</h2>
 		<div class="row">
 			<input type="text" placeholder="Name, e.g. Driveway" bind:value={siteName} />
 			<button onclick={save}>Save</button>
@@ -658,14 +833,14 @@
 			<button onclick={importSaves}>Import saves</button>
 		</div>
 		<div class="row">
-			<button onclick={exportGeo} disabled={!result}>Path as GeoJSON</button>
-			<button onclick={passList} disabled={!result}>Pass list</button>
+			<button onclick={exportGeo} disabled={!result?.steps.length}>Path as GeoJSON</button>
+			<button onclick={passList} disabled={!result?.steps.length}>Pass list</button>
 		</div>
 		<textarea bind:value={io} placeholder="Exports appear here. Paste a saves export here, then press Import saves."></textarea>
 
 		<h2>Assumptions</h2>
 		<p class="assume">
-			The machine drives straight in from the dock to the entry point on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
+			Each area is entered by a pathway; the pathway's last stretch sets the heading the machine drives in on. The machine drives in on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
 			its whole 25 in radius circle cleared. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
 			sidewalks in the Yarbo app.
 		</p>
@@ -673,10 +848,18 @@
 
 	<div class="mapwrap">
 		<div class="map" bind:this={mapEl}></div>
-		{#if error || (result && result.stats.coverage < 0.5)}
-			<div class="mapmsg">{error || `Only ${Math.round((result?.stats.coverage ?? 0) * 100)}% of the area is reached. ${result?.warnings[0] ?? ''}`}</div>
-		{:else if S.outer.length >= 3 && !S.hub}
-			<div class="mapmsg info">Tap Set entry, then tap where the dock path comes into the area.</div>
+		{#if error}
+			<div class="mapmsg">{error}</div>
+		{:else if S.areas.length && !S.dock}
+			<div class="mapmsg info">Tap Set dock, then tap where the charging dock is.</div>
+		{:else if S.areas.length && !S.paths.length}
+			<div class="mapmsg info">Tap New pathway and draw it from the dock into the first area.</div>
+		{:else if result && !result.steps.length && result.warnings.length}
+			<div class="mapmsg">{result.warnings[0]}</div>
+		{:else if result?.unreached.length}
+			<div class="mapmsg info">No pathway gets to {result.unreached.map((n) => `“${n}”`).join(', ')}. Tap New pathway to draw one.</div>
+		{:else if result && result.steps.length && result.stats.coverage < 0.5}
+			<div class="mapmsg">Only {Math.round(result.stats.coverage * 100)}% of the area is reached. {result.warnings[0] ?? ''}</div>
 		{/if}
 		{#if !tilesOk}<div class="nomap">The map imagery isn't loading. Check your connection, or switch to Street with the layers button.</div>{/if}
 		{#if !panelOpen}<button class="primary showpanel" onclick={() => (panelOpen = true)}>Show panel</button>{/if}
@@ -921,6 +1104,61 @@
 		height: 12px;
 		border: 0;
 		background: rgba(255, 40, 60, 0.7);
+	}
+	h3 {
+		font-size: 13px;
+		margin: 12px 0 4px;
+		color: var(--dim);
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+	}
+	select {
+		flex: 1;
+		background: var(--bg);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		padding: 8px;
+		font: inherit;
+	}
+	.items {
+		list-style: none;
+		padding: 0;
+		margin: 0 0 6px;
+	}
+	.items li {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 3px 4px;
+		border-radius: 6px;
+	}
+	.items li.on {
+		background: #1c3442;
+	}
+	.items li > input[type='text'],
+	.items li > span:first-child {
+		flex: 1;
+		background: transparent;
+		color: var(--ink);
+		border: 1px solid transparent;
+		border-radius: 6px;
+		padding: 4px 6px;
+		font: inherit;
+	}
+	.items li > input[type='text']:focus {
+		border-color: var(--line);
+	}
+	.tag {
+		font-size: 12px;
+		color: var(--dim);
+		white-space: nowrap;
+	}
+	.tag.bad {
+		color: var(--bad);
+	}
+	.items .x {
+		padding: 2px 8px;
 	}
 	.check {
 		display: flex;

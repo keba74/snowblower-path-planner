@@ -34,8 +34,7 @@ export class SnowFx {
 	private frame: LocalFrame | null = null;
 	private lastT = 0;
 	private lastFlight = 1;
-	private outer: Pt[] = [];
-	private holes: Pt[][] = [];
+	private shapes: { outer: Pt[]; holes: Pt[][] }[] = [];
 	private segs: PlowSeg[] = [];
 	private width = 0.61;
 	enabled = true;
@@ -56,9 +55,8 @@ export class SnowFx {
 		this.frame = frame;
 	}
 
-	setPlan(outer: Pt[], holes: Pt[][], segs: PlowSeg[], width: number) {
-		this.outer = outer;
-		this.holes = holes;
+	setPlan(shapes: { outer: Pt[]; holes: Pt[][] }[], segs: PlowSeg[], width: number) {
+		this.shapes = shapes;
 		this.segs = segs;
 		this.width = width;
 	}
@@ -78,8 +76,10 @@ export class SnowFx {
 		// fresh snow over the whole area
 		ctx.save();
 		ctx.beginPath();
-		ring(this.outer);
-		this.holes.forEach(ring);
+		for (const sh of this.shapes) {
+			ring(sh.outer);
+			sh.holes.forEach(ring);
+		}
 		ctx.fillStyle = 'rgba(244,250,255,0.82)';
 		ctx.fill('evenodd');
 		// erase what the blade has cleared so far
@@ -132,7 +132,7 @@ export class SnowFx {
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		ctx.clearRect(0, 0, size.x, size.y);
 		if (!this.frame) return;
-		if (this.cover && this.outer.length) this.drawCover(t);
+		if (this.cover && this.shapes.length) this.drawCover(t);
 		if (!this.enabled || !this.throws.length) return;
 		const F = this.frame;
 

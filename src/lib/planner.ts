@@ -36,6 +36,8 @@ export interface PlanOptions {
 	skipThrow?: boolean;
 	/** Curves mode: when no curve fits, widen a spine or rib into a spin corridor to reach what's left. */
 	spinFallback: boolean;
+	/** Heading on arrival at the entry, when the machine comes in along a pathway. */
+	entryHeading?: number;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -109,6 +111,12 @@ export interface PlanStats {
 export interface PlanResult {
 	steps: Step[];
 	grid: Grid;
+	/** where the plan starts and ends (moved inside the area if needed), and the heading there */
+	entry: Pt;
+	h0: number;
+	/** the turning pad's spin point, if there is room for one */
+	hub: Pt | null;
+	hubD: number;
 	warnings: string[];
 	stats: PlanStats;
 }
@@ -226,7 +234,7 @@ function slice(pts: Pt[], d0: number, d1: number): Pt[] {
 }
 
 /** Arc from A with heading h, turning by signed angle th on radius R. */
-function arc(A: Pt, h: number, th: number, R: number): Pt[] {
+export function arc(A: Pt, h: number, th: number, R: number): Pt[] {
 	const s = Math.sign(th) || 1,
 		C = add(A, mul(left(dir(h)), s * R)),
 		a0 = h - (s * Math.PI) / 2;
@@ -267,7 +275,7 @@ function makeGrid(A: Shape, cell: number): Grid {
 	return { x0, y0, cell, nx, ny, ins, clr, mark, gen: 1, nIn };
 }
 
-function cellAt(g: Grid, p: Pt): number {
+export function cellAt(g: Grid, p: Pt): number {
 	const i = Math.floor((p[0] - g.x0) / g.cell),
 		j = Math.floor((p[1] - g.y0) / g.cell);
 	if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return -1;
@@ -338,7 +346,7 @@ function freshShare(g: Grid, pts: Pt[], hw: number): { share: number; area: numb
 }
 
 /** True when every snow cell under the machine's spin circle is already cleared. */
-function spinOK(g: Grid, p: Pt, r: number, before = Infinity): boolean {
+export function spinOK(g: Grid, p: Pt, r: number, before = Infinity): boolean {
 	const i0 = Math.floor((p[0] - r - g.x0) / g.cell),
 		i1 = Math.floor((p[0] + r - g.x0) / g.cell);
 	const j0 = Math.floor((p[1] - r - g.y0) / g.cell),
@@ -510,7 +518,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		entry = moved;
 		warnings.push('The entry point was outside the area, so the path starts where the dock path crosses into it.');
 	}
-	const h0 = dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : angOf(sub(centroid, entry));
+	const h0 = P.entryHeading ?? (dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : angOf(sub(centroid, entry)));
 	{
 		const first = rayHit(entry, dir(h0), A).t;
 		if (first < 2)
@@ -1150,6 +1158,10 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	return {
 		steps: seq,
 		grid: G,
+		entry,
+		h0,
+		hub: hubD >= 0 ? hub : null,
+		hubD,
 		warnings,
 		stats: {
 			coverage: G.nIn ? nClr / G.nIn : 0,
