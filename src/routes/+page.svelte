@@ -784,7 +784,7 @@
 		</div>
 		{#if (result?.areas.length ?? 0) > 1}
 			<ul class="items">
-				{#each result!.areas as a (a.id)}<li><span>{a.name}</span><span class="tag">{a.error ? 'not planned' : `${(a.coverage * 100).toFixed(1)}% cleared`}</span></li>{/each}
+				{#each result!.areas as a (a.id)}<li><span>{a.name}</span><span class="tag" class:bad={!!a.error}>{a.error ? `not cleared: ${a.error}` : `${(a.coverage * 100).toFixed(1)}% cleared`}</span></li>{/each}
 			</ul>
 		{/if}
 		{#each (result?.warnings ?? []).filter((w) => !w.startsWith('No pathway reaches')) as w (w)}<div class="warn">{w}</div>{/each}
@@ -845,6 +845,9 @@
 			<button onclick={importSaves}>Import saves</button>
 		</div>
 		<div class="row">
+			<button onclick={() => { io = JSON.stringify($state.snapshot(S)); hint = 'Your current layout is in the box below. Copy it to share it.'; }}>Show current layout</button>
+		</div>
+		<div class="row">
 			<button onclick={exportGeo} disabled={!result?.steps.length}>Path as GeoJSON</button>
 			<button onclick={passList} disabled={!result?.steps.length}>Pass list</button>
 		</div>
@@ -866,6 +869,11 @@
 			<div class="mapmsg info">Tap Set dock, then tap where the charging dock is.</div>
 		{:else if result && !result.steps.length && result.warnings.length}
 			<div class="mapmsg">{result.warnings[0]}</div>
+		{:else if result?.areas.some((a) => a.error)}
+			<div class="mapmsg">
+				{result.areas.filter((a) => a.error).map((a) => `“${a.name}” isn't cleared: ${a.error!.replace(/\.$/, "")}.`).join(' ')}
+				{result.warnings.find((w) => w.startsWith("Can't drive") || w.includes('planned but')) ?? ''}
+			</div>
 		{:else if result?.unreached.length}
 			<div class="mapmsg info">No pathway gets to {result.unreached.map((n) => `“${n}”`).join(', ')}. Tap New pathway to draw one.</div>
 		{:else if result && result.steps.length && result.stats.coverage < 0.5}

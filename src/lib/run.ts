@@ -285,10 +285,31 @@ export function buildRun(
 		}
 		const f = fillet(cut, full.radius);
 		if (f.tight) warnings.push(`Pathway “${link.path.name}” has a corner tighter than your curve radius; it is rounded as much as it fits.`);
-		const pathPts = f.pts;
-		const entry = pathPts[pathPts.length - 1];
-		const res = plan(area, entry, { ...opts, entryHeading: headingAtEnd(pathPts) }, null);
+		let pathPts = f.pts;
+		const entry = pathPts[pathPts.length - 1],
+			h = headingAtEnd(pathPts);
+		let res = plan(area, entry, { ...opts, entryHeading: h }, null);
+		// Too little room straight ahead (a small area, or a pathway aimed at a near edge):
+		// curve the end of the pathway toward open ground, as gently as fits.
+		if ('error' in res && res.error.startsWith('Driving straight in')) {
+			let tries = 0;
+			bend: for (const deg of [20, -20, 40, -40, 60, -60, 90, -90])
+				for (const Rr of [full.radius, full.radius / 2, 0.6]) {
+					if (Rr > full.radius) continue;
+					const th = (deg * Math.PI) / 180,
+						a = arc(entry, h, th, Rr);
+					if (!a.every((q) => inside(q, area))) continue;
+					if (tries++ > 10) break bend;
+					const r2 = plan(area, a[a.length - 1], { ...opts, entryHeading: h + th }, null);
+					if ('error' in r2) continue;
+					res = r2;
+					pathPts = pathPts.concat(a.slice(1));
+					if (Rr < full.radius - 1e-6) warnings.push(`Pathway “${link.path.name}” has to curve tighter than your curve radius to get into ${area.name}.`);
+					break bend;
+				}
+		}
 		if ('error' in res) {
+			res.error = res.error.replace('Driving straight in from the dock', 'Driving straight in along its pathway').replace('Move the dock or the entry point so the line from the dock through the entry runs into open ground.', 'Aim the end of the pathway at open ground in the area.');
 			reports.push({ id, name: area.name, coverage: 0, areaM2: 0, error: res.error });
 			warnings.push(`${area.name}: ${res.error}`);
 			continue;
@@ -435,15 +456,20 @@ export function buildRun(
 			const S = cp.pathPts[0],
 				hs = angOf(sub(cp.pathPts[1], cp.pathPts[0]));
 			const g = ap.res.grid;
-			// a spin point just behind the pathway start, on cleared ground, with clear ground ahead to it
-			let P: Pt | null = null;
-			for (let kk = 0; kk <= 4; kk += 0.1) {
-				const q = add(S, mul(dir(hs), -kk));
-				if (spinnable(g, q) && clearLine(g, q, S, false)) {
-					P = q;
-					break;
+			// a spin point behind the pathway start, on cleared ground. Nearest first, straight behind
+			// first, then up to 30° off. From there it drives straight to the start, plowing any snow
+			// left on the way (forward on fresh snow is fine; only spins need cleared ground).
+			let P: Pt | null = null,
+				tries = 0;
+			search: for (let kk = 0; kk <= 15; kk += 0.1)
+				for (const off of [0, 10, -10, 20, -20, 30, -30]) {
+					if (kk < 0.05 && off) continue;
+					const q = add(S, mul(dir(hs + (off * Math.PI) / 180), -kk));
+					if (spinnable(g, q) && tries++ < 25 && (!hub || route(g, hub, q))) {
+						P = q;
+						break search;
+					}
 				}
-			}
 			const wp = hub && P ? route(g, hub, P) : null;
 			if (!hub || !P || !wp) {
 				warnings.push(`Can't drive over cleared ground in ${ap.area.name} to the start of pathway “${cp.link.path.name}” without spinning on snow. Start that pathway somewhere more open, or nearer the turning pad.`);
@@ -455,8 +481,11 @@ export function buildRun(
 				pivot(wp[i - 1], angOf(sub(wp[i], wp[i - 1])), `${ap.area.name}: spin on cleared ground`, i === 1);
 				push({ kind: 'transit', pts: [wp[i - 1], wp[i]], label: `${ap.area.name}: drive over cleared ground` });
 			}
-			pivot(P, hs, `${ap.area.name}: line up with pathway ${cp.link.path.name}`);
-			if (len(sub(S, P)) > 0.01) push({ kind: 'transit', pts: [P, S], label: `${ap.area.name}: drive to pathway ${cp.link.path.name}` });
+			pivot(P, len(sub(S, P)) > 0.01 ? angOf(sub(S, P)) : hs, `${ap.area.name}: line up with pathway ${cp.link.path.name}`);
+			if (len(sub(S, P)) > 0.01) {
+				if (clearLine(g, P, S, false)) push({ kind: 'transit', pts: [P, S], label: `${ap.area.name}: drive to pathway ${cp.link.path.name}` });
+				else push({ kind: 'plow', pts: [P, S], label: `${ap.area.name}: plow straight to pathway ${cp.link.path.name}` });
+			}
 			plowPath(cp.link.path.name, cp.pathPts, cleared, kids.filter((x) => x !== k).map((x) => byId.get(x)!));
 			visit(k);
 			// back home to this area's entry: back up the pathway, retrace the route
@@ -531,6 +560,7 @@ export function buildRun(
 		} else if (x.kind === 'reverse') st.revD += polyLen(x.pts);
 		else st.trD += polyLen(x.pts);
 	}
+	for (const r of reports) if (plans.has(r.id) && !visited.has(r.id)) r.error = 'not reached over cleared ground';
 	for (const [id, { area }] of plans) if (!visited.has(id)) warnings.push(`“${area.name}” is planned but the robot can't get to it over cleared ground, so it is left out.`);
 	if (!plans.size && !unreached.length && runSet.size) warnings.push('None of the areas in this run could be planned.');
 	return { steps: seq, grids, warnings, stats: st, areas: reports, unreached };
