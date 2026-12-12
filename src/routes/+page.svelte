@@ -4,6 +4,7 @@
 	import { plan, FT, IN, DEFAULTS, polyLen, type PlanResult, type Pt, type Step } from '../lib/planner';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
+	import { SnowFx, type Throw } from '../lib/snowfx';
 	import { PDEF, emptySite, normalise, loadLast, saveLast, hadLast, listSites, writeSites, type Params, type SiteState, type SavedSite } from '../lib/store';
 
 	let S = $state<SiteState>(emptySite());
@@ -24,6 +25,8 @@
 
 	let mapEl: HTMLDivElement;
 	let mv: MapView | null = null;
+	let fx: SnowFx | null = null;
+	let showSnow = $state(true);
 	let frame: LocalFrame | null = null;
 
 	const p = $derived<Params>({ ...PDEF, ...S.params });
@@ -131,6 +134,8 @@
 			frame = null;
 			mv?.drawPlan(null, null, showCov, showThrow);
 			mv?.drawBot(null, 0, null, 0, 0, 0);
+			fx?.set([], null);
+			fx?.draw(0, 1);
 			return;
 		}
 		const f = new LocalFrame(S.outer as LL[]);
@@ -184,8 +189,38 @@
 		});
 		tlLen = t;
 		tPos = 0;
+		buildThrows();
 		showPose();
 	}
+	// Snow leaves the chute every 15 in of plowing, aimed sideways and a little forward.
+	function buildThrows() {
+		const out: Throw[] = [];
+		const dist = p.throwDist * FT;
+		let seed = 1;
+		const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+		const along = new Map<number, number>();
+		for (const e of TL) {
+			if (e.pivot) continue;
+			const st = result!.steps[e.si];
+			if (st.kind !== 'plow' || !st.chute) continue;
+			const total = polyLen(st.pts),
+				marks = st.throwMarks ?? [];
+			const side = st.chute === 'left' ? 1 : -1,
+				L = e.t1 - e.t0;
+			let d0 = along.get(e.si) ?? 0;
+			for (let x = 0.38 - (d0 % 0.38); x < L; x += 0.38) {
+				const f = x / L,
+					pos: Pt = [e.a![0] + (e.b![0] - e.a![0]) * f, e.a![1] + (e.b![1] - e.a![1]) * f];
+				const ang = e.h! + side * (Math.PI / 2 - 0.3) + (rnd() - 0.5) * 0.25,
+					r = dist * (0.8 + 0.35 * rnd());
+				const mk = marks[Math.min(marks.length - 1, Math.floor(((d0 + x) / (total || 1)) * marks.length))];
+				out.push({ t: e.t0 + x, from: pos, to: [pos[0] + Math.cos(ang) * r, pos[1] + Math.sin(ang) * r], bad: !!mk && mk.q < 0 });
+			}
+			along.set(e.si, d0 + L);
+		}
+		fx?.set(out, frame);
+	}
+
 	function poseAt(t: number) {
 		let lo = 0,
 			hi = TL.length - 1;
@@ -204,7 +239,13 @@
 		if (!result || !TL.length) {
 			stepText = '';
 			mv?.drawBot(null, 0, null, 0, 0, 0);
+			fx?.set([], null);
+			fx?.draw(0, 1);
 			return;
+		}
+		if (fx) {
+			fx.enabled = showSnow;
+			fx.draw(tPos, 0.35 * Math.max(4, speed));
 		}
 		const ps = poseAt(tPos);
 		if (!ps) return;
@@ -440,6 +481,7 @@
 				draftClosed: finish
 			});
 			mv.onTiles = (ok) => (tilesOk = ok);
+			fx = new SnowFx(mv.map);
 			setTimeout(() => {
 				if (!cancelled && mv && !mv.map.getContainer().querySelector('.leaflet-tile-loaded')) tilesOk = false;
 			}, 8000);
@@ -453,6 +495,7 @@
 		return () => {
 			cancelled = true;
 			stop();
+			fx?.destroy();
 			mv?.map.remove();
 		};
 	});
@@ -563,6 +606,7 @@
 				showPose();
 			}}
 		/>
+		<label class="check"><input type="checkbox" bind:checked={showSnow} onchange={showPose} /> Show thrown snow and the piles it leaves</label>
 		<p class="step">{stepText}</p>
 
 		<h2>6. Save</h2>
