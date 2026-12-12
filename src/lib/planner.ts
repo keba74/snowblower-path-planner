@@ -36,6 +36,10 @@ export interface PlanOptions {
 	skipThrow?: boolean;
 	/** Curves mode: when no curve fits, widen a spine or rib into a spin corridor to reach what's left. */
 	spinFallback: boolean;
+	/** Straight lanes: lane direction to use (otherwise both of the best direction and the one across it are tried). */
+	laneDir?: number;
+	/** set on the retries with a smaller curve radius in a small area */
+	noShrink?: boolean;
 	/** Heading on arrival at the entry, when the machine comes in along a pathway. */
 	entryHeading?: number;
 }
@@ -574,6 +578,45 @@ function laneAngle(A: Shape, s: number): number {
  * the machine drives in from it in a straight line, so its heading at the entry is dock -> entry.
  */
 export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
+	const r = planDir(area, entry, opts, dock);
+	if (opts.noShrink || 'error' in r || r.hub) return r;
+	// No room for a turning pad with curves this wide (a small area): try tighter curves here only,
+	// halving down to 2 ft, and keep the first that has room to spin.
+	const R0 = opts.radius ?? DEFAULTS.radius;
+	let best: { r: PlanResult; R: number } | null = null;
+	for (let Rr = R0 / 2; Rr >= 2 * FT - 1e-9; Rr /= 2) {
+		const r2 = planDir(area, entry, { ...opts, radius: Rr, noShrink: true }, dock);
+		if ('error' in r2 || !r2.hub) continue;
+		const score = (x: PlanResult) => x.stats.coverage - 0.5 * x.stats.badSpin / Math.max(1, x.stats.pivots);
+		if (!best || score(r2) > score(best.r) + 0.01) best = { r: r2, R: Rr };
+	}
+	if (!best || best.r.stats.coverage <= r.stats.coverage) return r;
+	const r2 = best.r;
+	r2.warnings = r2.warnings.filter((w) => !w.startsWith('There is no room to spin'));
+	r2.warnings.unshift(`This area is too small to turn with ${Math.round(R0 / FT)} ft curves, so it uses ${Math.round((best.R / FT) * 10) / 10} ft curves here.`);
+	return r2;
+}
+
+function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
+	if (opts.mode === 'lanes' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+		// try the direction with the fewest lanes and the one across it; keep the one that clears
+		// more, or when they clear about the same, the one with less driving
+		const P0: PlanOptions = { ...DEFAULTS, ...opts };
+		const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
+		const r1 = planOne(area, entry, { ...opts, laneDir: a }, dock);
+		const r2 = planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock);
+		if ('error' in r1) return r2;
+		if ('error' in r2) return r1;
+		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
+		const c1 = r1.stats.coverage,
+			c2 = r2.stats.coverage;
+		if (Math.abs(c1 - c2) > 0.01) return c1 > c2 ? r1 : r2;
+		return effort(r1) <= effort(r2) ? r1 : r2;
+	}
+	return planOne(area, entry, opts, dock);
+}
+
+function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	const P: PlanOptions = { ...DEFAULTS, ...opts };
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
 	const throwSet = new Set(area.throwEdges ?? []);
@@ -896,7 +939,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	// Optimized lanes: corridors only across the lane direction, so lanes off them run straight and long.
 	const corr = P.mode !== 'curves';
 	const rootStep = P.mode === 'lanes' ? 180 : P.mode === 'spin' ? 10 : 7.5;
-	const rot = P.mode === 'lanes' ? laneAngle(A, s) + Math.PI / 2 : P.rotation;
+	const rot = P.mode === 'lanes' ? (P.laneDir ?? laneAngle(A, s)) + Math.PI / 2 : P.rotation;
 	let added = 0;
 	if (P.mode === 'lanes' && hubD >= 0) {
 		// a corridor straight across through the turning pad, lanes off it both ways...
