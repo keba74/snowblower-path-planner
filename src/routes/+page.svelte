@@ -41,7 +41,7 @@
 
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
-		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 30, step: 0.5, note: 'Every curve on fresh snow uses at least this radius.' },
+		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow uses at least this radius.' },
 		{ k: 'ribAngle', label: 'Branch angle off a spine', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Smaller = gentler branching, longer drives.' },
 		{ k: 'pad', label: 'Cleared hub pad radius', unit: 'ft', min: 0, max: 15, step: 0.5, note: 'Short out-and-back runs that make room to spin at the dock.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
