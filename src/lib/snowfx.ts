@@ -8,6 +8,8 @@ export interface Throw {
 	from: Pt;
 	to: Pt;
 	bad: boolean;
+	/** when a later pass picks this snow up again (timeline units), if it does */
+	gone?: number;
 }
 
 const PILE = 0.5; // metres per pile cell
@@ -22,8 +24,6 @@ export class SnowFx {
 	private ctx: CanvasRenderingContext2D;
 	private throws: Throw[] = [];
 	private frame: LocalFrame | null = null;
-	private piles = new Map<string, { p: Pt; n: number; bad: number }>();
-	private landed = 0; // throws[0..landed) are in piles
 	private lastT = 0;
 	private lastFlight = 1;
 	enabled = true;
@@ -40,12 +40,6 @@ export class SnowFx {
 	set(throws: Throw[], frame: LocalFrame | null) {
 		this.throws = throws;
 		this.frame = frame;
-		this.reset();
-	}
-
-	private reset() {
-		this.piles.clear();
-		this.landed = 0;
 	}
 
 	/** t: playback position; flight: how long a throw stays in the air, in the same units. */
@@ -66,21 +60,22 @@ export class SnowFx {
 		if (!this.enabled || !this.frame || !this.throws.length) return;
 		const F = this.frame;
 
-		// Piles: everything that has landed by now. Rebuild when playback went backwards.
+		// Piles: snow that has landed by now and hasn't been picked up again by a later pass.
 		const T = this.throws;
-		if (this.landed > 0 && this.landed <= T.length && T[this.landed - 1].t + flight > t) this.reset();
-		while (this.landed < T.length && T[this.landed].t + flight <= t) {
-			const th = T[this.landed++];
+		const piles = new Map<string, { p: Pt; n: number; bad: number }>();
+		for (const th of T) {
+			if (th.t + flight > t) break;
+			if (th.gone != null && th.gone <= t) continue;
 			const key = `${Math.round(th.to[0] / PILE)},${Math.round(th.to[1] / PILE)}`;
-			const pile = this.piles.get(key);
+			const pile = piles.get(key);
 			if (pile) {
 				pile.n++;
 				if (th.bad) pile.bad++;
-			} else this.piles.set(key, { p: [Math.round(th.to[0] / PILE) * PILE, Math.round(th.to[1] / PILE) * PILE], n: 1, bad: th.bad ? 1 : 0 });
+			} else piles.set(key, { p: [Math.round(th.to[0] / PILE) * PILE, Math.round(th.to[1] / PILE) * PILE], n: 1, bad: th.bad ? 1 : 0 });
 		}
 		const px = (p: Pt) => map.latLngToContainerPoint(F.toLL(p));
 		const mPerPx = this.metresPerPixel();
-		for (const pile of this.piles.values()) {
+		for (const pile of piles.values()) {
 			const c = px(pile.p),
 				r = Math.min(PILE * 1.1, 0.18 + 0.07 * Math.sqrt(pile.n)) / mPerPx;
 			if (c.x < -r || c.y < -r || c.x > size.x + r || c.y > size.y + r) continue;

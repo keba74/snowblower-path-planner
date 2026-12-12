@@ -193,32 +193,25 @@
 		buildThrows();
 		showPose();
 	}
-	// Snow leaves the chute every 15 in of plowing, aimed sideways and a little forward.
+	// Snow leaves the chute where the planner aimed it (see throwMarks), timed by distance along the pass.
 	function buildThrows() {
 		const out: Throw[] = [];
-		const dist = p.throwDist * FT;
-		let seed = 1;
-		const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-		const along = new Map<number, number>();
-		for (const e of TL) {
-			if (e.pivot) continue;
-			const st = result!.steps[e.si];
-			if (st.kind !== 'plow' || !st.chute) continue;
-			const total = polyLen(st.pts),
-				marks = st.throwMarks ?? [];
-			const side = st.chute === 'left' ? 1 : -1,
-				L = e.t1 - e.t0;
-			let d0 = along.get(e.si) ?? 0;
-			for (let x = 0.38 - (d0 % 0.38); x < L; x += 0.38) {
-				const f = x / L,
-					pos: Pt = [e.a![0] + (e.b![0] - e.a![0]) * f, e.a![1] + (e.b![1] - e.a![1]) * f];
-				const ang = e.h! + side * (Math.PI / 2 - 0.3) + (rnd() - 0.5) * 0.25,
-					r = dist * (0.8 + 0.35 * rnd());
-				const mk = marks[Math.min(marks.length - 1, Math.floor(((d0 + x) / (total || 1)) * marks.length))];
-				out.push({ t: e.t0 + x, from: pos, to: [pos[0] + Math.cos(ang) * r, pos[1] + Math.sin(ang) * r], bad: !!mk && mk.q < 0 });
-			}
-			along.set(e.si, d0 + L);
-		}
+		const start = new Map<number, number>();
+		for (const e of TL) if (!e.pivot && !start.has(e.si)) start.set(e.si, e.t0);
+		result!.steps.forEach((st, si) => {
+			if (st.kind !== 'plow' || !st.throwMarks) return;
+			const t0 = start.get(si) ?? 0;
+			for (const m of st.throwMarks)
+				if (m.amount > 1)
+					out.push({
+						t: t0 + m.d,
+						from: m.p,
+						to: m.to,
+						bad: m.q < 0,
+						gone: m.pickedStep != null ? (start.get(m.pickedStep) ?? 0) + (m.pickedD ?? 0) : undefined
+					});
+		});
+		out.sort((a, b) => a.t - b.t);
 		fx?.set(out, frame);
 	}
 
@@ -411,6 +404,7 @@
 		}
 	}
 
+	const throwLabel = $derived(S.throwEdges.length ? 'of the snow thrown over a throw line' : 'of the snow thrown out over an edge');
 	const fmtFt = (m: number) => `${Math.round(m / FT).toLocaleString()} ft`;
 	const stats = $derived.by(() => {
 		if (!result) return [];
@@ -422,7 +416,9 @@
 			[fmtFt(s.revD), 'backing up on cleared snow'],
 			[fmtFt(s.trD), 'driving on cleared snow'],
 			[`${s.pivots - s.fieldSpins} / ${s.fieldSpins}`, 'spins at hub / on corridors'],
-			[`${s.passes}`, 'plowing passes'],
+			[`${Math.round(s.snowOut * 100)}%`, throwLabel],
+			[`${Math.round(s.snowLeft * 100)}%`, 'of the snow left on the ground'],
+			[`${s.passes}`, `plowing passes (${s.secondPasses} second passes)`],
 			[`${s.added}`, p.mode === 'spin' ? 'corridors added' : 'spines and branch groups added']
 		];
 	});
@@ -583,7 +579,7 @@
 			<div><i style="border-color:var(--rev);border-top-style:dashed"></i>Back up on just-cleared snow</div>
 			<div><i style="border-color:var(--tr);border-top-width:2px"></i>Drive forward on cleared snow</div>
 			<div><i class="dot"></i>Spin on cleared corridor (red = not clear yet)</div>
-			<div><i style="border-color:var(--ok);border-top-width:2px"></i>Snow throw side (red tick = bad throw)</div>
+			<div><i style="border-color:var(--ok);border-top-width:2px"></i>Throw over a throw line (blue: relayed toward one, red: onto cleared ground)</div>
 			<div><i class="sq"></i>Snow the plan doesn't reach</div>
 		</div>
 		<label class="check"><input type="checkbox" bind:checked={showCov} /> Show cleared and missed ground</label>
@@ -640,7 +636,7 @@
 		<h2>Assumptions</h2>
 		<p class="assume">
 			The hub (dock spot) is already clear, so spinning there is safe. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
-			its whole 25 in radius circle cleared. The chute throws left or right of travel. Yarbo can't import paths, so use the pass list as a guide for drawing
+			its whole 25 in radius circle cleared. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
 			sidewalks in the Yarbo app.
 		</p>
 	</aside>

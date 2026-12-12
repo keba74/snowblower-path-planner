@@ -184,9 +184,15 @@ export class MapView {
 				L.circleMarker(F.toLL(st.at!), { radius: 5, color: st.ok ? C.ice : C.bad, weight: 2, fillOpacity: st.ok ? 0.2 : 0.6 })
 					.bindTooltip(st.ok ? 'Spin on cleared corridor' : 'Spin on ground that is not fully cleared')
 					.addTo(this.gSpin);
-			st.throwMarks?.forEach((t) =>
-				L.polyline([F.toLL(t.p), F.toLL(t.to)], { color: t.q < 0 ? C.bad : C.ok, weight: t.q < 0 ? 3 : 1.5, interactive: false }).addTo(this.gThrow)
-			);
+			st.throwMarks?.forEach((t, i) => {
+				if (i % 2 && t.q >= 0) return; // thin out the good ones
+				const dx = t.to[0] - t.p[0],
+					dy = t.to[1] - t.p[1],
+					d = Math.hypot(dx, dy) || 1,
+					k = Math.min(1, 2.5 / d);
+				const end: Pt = [t.p[0] + dx * k, t.p[1] + dy * k];
+				L.polyline([F.toLL(t.p), F.toLL(end)], { color: t.q < 0 ? C.bad : t.q === 2 ? C.ok : C.ice, weight: t.q < 0 ? 3 : 1.5, interactive: false }).addTo(this.gThrow);
+			});
 		}
 		const seen = new Set<string>();
 		for (const st of r.steps)

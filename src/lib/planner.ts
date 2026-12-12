@@ -39,10 +39,20 @@ export interface PlanOptions {
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
 
+/**
+ * One sample of snow leaving the chute. d: distance along the pass, p: where the machine is,
+ * to: where the snow lands. q: 2 over a throw line, 1 onto unplowed snow (relayed),
+ * -1 back onto cleared ground, -2 over an edge that isn't a throw line or into a no-go zone.
+ */
 export interface ThrowMark {
+	d: number;
 	p: Pt;
 	to: Pt;
 	q: number;
+	amount: number;
+	/** when it is picked up again by a later pass: that step's index and distance along it */
+	pickedStep?: number;
+	pickedD?: number;
 }
 
 export interface Step {
@@ -59,6 +69,7 @@ export interface Step {
 	chute?: 'left' | 'right';
 	throwMarks?: ThrowMark[];
 	badThrow?: boolean;
+	second?: boolean;
 }
 
 export interface Grid {
@@ -87,6 +98,11 @@ export interface PlanStats {
 	ribAngle: number;
 	badThrow: number;
 	badSpin: number;
+	/** shares of all the snow: thrown over a throw line, over a wrong edge or into a no-go zone, still on the ground */
+	snowOut: number;
+	snowWrong: number;
+	snowLeft: number;
+	secondPasses: number;
 }
 
 export interface PlanResult {
@@ -337,6 +353,93 @@ function spinOK(g: Grid, p: Pt, r: number, before = Infinity): boolean {
 			if (before === Infinity ? !isClear(g, k) : !(g.clr[k] >= 0 && g.clr[k] < before)) return false;
 		}
 	return true;
+}
+
+/**
+ * Walking distance inside the area from every cell to the nearest throw line (any outer edge when
+ * none is marked). Snow is relayed along this field, so it goes round corners, not through walls.
+ */
+function throwDistanceField(g: Grid, A: Shape, throwSet: Set<number>): Float64Array {
+	const D = new Float64Array(g.ins.length).fill(Infinity);
+	const edges = A.outer.map((a, i) => [a, A.outer[(i + 1) % A.outer.length]] as [Pt, Pt]).filter((_, i) => !throwSet.size || throwSet.has(i));
+	const segDist = (p: Pt, a: Pt, b: Pt) => {
+		const e = sub(b, a),
+			L2 = e[0] * e[0] + e[1] * e[1] || 1e-12;
+		const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / L2));
+		return len(sub(p, add(a, mul(e, t))));
+	};
+	// seeds: cells next to a throw line
+	const heap: [number, number][] = [];
+	const push = (d: number, k: number) => {
+		heap.push([d, k]);
+		let i = heap.length - 1;
+		while (i > 0) {
+			const pIdx = (i - 1) >> 1;
+			if (heap[pIdx][0] <= heap[i][0]) break;
+			[heap[pIdx], heap[i]] = [heap[i], heap[pIdx]];
+			i = pIdx;
+		}
+	};
+	const pop = () => {
+		const top = heap[0],
+			last = heap.pop()!;
+		if (heap.length) {
+			heap[0] = last;
+			let i = 0;
+			for (;;) {
+				const l = 2 * i + 1,
+					r = l + 1;
+				let m = i;
+				if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+				if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+				if (m === i) break;
+				[heap[m], heap[i]] = [heap[i], heap[m]];
+				i = m;
+			}
+		}
+		return top;
+	};
+	for (let j = 0; j < g.ny; j++)
+		for (let i = 0; i < g.nx; i++) {
+			const k = j * g.nx + i;
+			if (!g.ins[k]) continue;
+			const c: Pt = [g.x0 + (i + 0.5) * g.cell, g.y0 + (j + 0.5) * g.cell];
+			let best = Infinity;
+			for (const [a, b] of edges) best = Math.min(best, segDist(c, a, b));
+			if (best <= 1.5 * g.cell) {
+				D[k] = best;
+				push(best, k);
+			}
+		}
+	const nb: [number, number, number][] = [
+		[1, 0, 1],
+		[-1, 0, 1],
+		[0, 1, 1],
+		[0, -1, 1],
+		[1, 1, Math.SQRT2],
+		[1, -1, Math.SQRT2],
+		[-1, 1, Math.SQRT2],
+		[-1, -1, Math.SQRT2]
+	];
+	while (heap.length) {
+		const [d, k] = pop();
+		if (d > D[k]) continue;
+		const i = k % g.nx,
+			j = (k - i) / g.nx;
+		for (const [di, dj, w] of nb) {
+			const ii = i + di,
+				jj = j + dj;
+			if (ii < 0 || jj < 0 || ii >= g.nx || jj >= g.ny) continue;
+			const kk = jj * g.nx + ii;
+			if (!g.ins[kk]) continue;
+			const nd = d + w * g.cell;
+			if (nd < D[kk]) {
+				D[kk] = nd;
+				push(nd, kk);
+			}
+		}
+	}
+	return D;
 }
 
 // ---------- plan graph ----------
@@ -596,8 +699,70 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		added++;
 	}
 
-	// ----- execution sequence -----
-	const steps: Step[] = [];
+	// ----- fine grid and distance to the nearest throw line, walking inside the area -----
+	let fc = Math.min(cell, 0.1);
+	while (((bb[2] - bb[0]) / fc) * ((bb[3] - bb[1]) / fc) > 400000) fc *= 1.4;
+	const G = makeGrid(A, fc);
+	const D = throwDistanceField(G, A, throwSet);
+	const Dat = (p: Pt) => {
+		const k = cellAt(G, p);
+		return k >= 0 && G.ins[k] ? D[k] : Infinity;
+	};
+	/** Direction from p that gets closer to a throw line fastest, or null. */
+	const towardLine = (p: Pt): Pt | null => {
+		let best = Dat(p),
+			dirB: Pt | null = null;
+		for (let i = 0; i < 24; i++) {
+			const v = dir((i * Math.PI) / 12),
+				dv = Dat(add(p, mul(v, 0.6)));
+			if (dv < best - 1e-9) {
+				best = dv;
+				dirB = v;
+			}
+		}
+		return dirB;
+	};
+	const nodeD = (nd: PNode) => {
+		let sum = 0,
+			n = 0;
+		const L = nd.len;
+		for (let d = 0; d <= L; d += 0.5) {
+			const v = Dat(pointAt(nd.pts, d).p);
+			if (isFinite(v)) {
+				sum += v;
+				n++;
+			}
+		}
+		return n ? sum / n : 0;
+	};
+
+	// ----- pass order: snow farthest from a throw line first, so it is relayed toward the line -----
+	// A pass can only run once everything it drives on is cleared: its parent, and for lanes the
+	// corridor's widening passes. The hub pad always comes first.
+	const dOf = new Map<PNode, number>();
+	for (const nd of nodes) dOf.set(nd, nd.kind === 'pad' ? Infinity : nodeD(nd));
+	const deps = new Map<PNode, PNode[]>();
+	for (const nd of nodes) {
+		const dl: PNode[] = [];
+		if (nd.parent) dl.push(nd.parent);
+		if (nd.kind === 'lane') for (const o of nodes) if (o.kind === 'side' && o.parent === nd.parent) dl.push(o);
+		if (nd.kind !== 'pad') for (const o of nodes) if (o.kind === 'pad') dl.push(o);
+		deps.set(nd, dl);
+	}
+	const done = new Set<PNode>(),
+		order: PNode[] = [];
+	while (order.length < nodes.length) {
+		let pick: PNode | null = null;
+		for (const nd of nodes) {
+			if (done.has(nd) || !deps.get(nd)!.every((x) => done.has(x))) continue;
+			if (!pick || dOf.get(nd)! > dOf.get(pick)!) pick = nd;
+		}
+		if (!pick) break;
+		done.add(pick);
+		order.push(pick);
+	}
+
+	// ----- driving between passes along cleared ground -----
 	const chain = (nd: PNode | null) => {
 		const c: PNode[] = [];
 		while (nd) {
@@ -606,95 +771,254 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		}
 		return c;
 	};
+	let curNode: PNode | null = null,
+		curD = 0;
+	const raw: Step[] = [];
 	const move = (kind: StepKind, pts: Pt[], label: string) => {
-		if (polyLen(pts) > 0.01) steps.push({ kind, pts, label });
+		if (polyLen(pts) > 0.01) raw.push({ kind, pts, label });
 	};
-	const pivot = (at: Pt, heading: number, label: string, hub = false) => steps.push({ kind: 'pivot', pts: [], at, heading, label, hub });
-	const goOut = (ch: PNode[], endD: number) => {
-		pivot(hub, ch[0].h0, 'Spin on the cleared hub', true);
-		ch.forEach((nd, i) => {
-			const to = i < ch.length - 1 ? ch[i + 1].attachD : endD;
-			move('transit', slice(nd.pts, 0, to), `Drive along cleared ${nd.label.toLowerCase()}`);
-			if (i < ch.length - 1 && ch[i + 1].entry === 'spin') pivot(pointAt(nd.pts, to).p, ch[i + 1].h0, 'Spin on the cleared corridor');
-		});
-	};
-	const goBack = (ch: PNode[], fromD: number) => {
-		for (let i = ch.length - 1; i >= 0; i--) {
-			const nd = ch[i],
-				from = i === ch.length - 1 ? fromD : ch[i + 1].attachD;
+	const pivot = (at: Pt, heading: number, label: string, isHub = false) => raw.push({ kind: 'pivot', pts: [], at, heading, label, hub: isHub });
+	/** Drive from where the machine is to distance d on node T (T null: the hub). */
+	function goTo(T: PNode | null, d: number) {
+		const a = chain(curNode),
+			b = chain(T);
+		let c = 0;
+		while (c < a.length && c < b.length && a[c] === b[c]) c++;
+		// back out of branches not shared with the target
+		for (let i = a.length - 1; i >= c; i--) {
+			const nd = a[i],
+				from = i === a.length - 1 ? curD : a[i + 1].attachD;
 			move('reverse', slice(nd.pts, from, 0), `Back up along ${nd.label.toLowerCase()}`);
-			if (i > 0 && nd.entry === 'spin') pivot(nd.pts[0], pointAt(ch[i - 1].pts, nd.attachD).h, 'Spin on the cleared corridor');
+			if (i > 0 && nd.entry === 'spin') pivot(nd.pts[0], pointAt(a[i - 1].pts, nd.attachD).h, 'Spin on the cleared corridor');
 		}
-	};
-	for (const F of families) {
-		if (!F.parent) {
-			for (const c of F.children) {
-				pivot(hub, c.h0, 'Spin on the cleared hub', true);
-				steps.push({ kind: 'plow', pts: c.pts, label: c.label, warn: c.warn });
-				move('reverse', c.pts.slice().reverse(), 'Back up to the hub');
-			}
-			continue;
+		// along the shared node to where the target's branch leaves it
+		if (c > 0) {
+			const nd = b[c - 1],
+				from = c === a.length ? curD : a[c].attachD,
+				to = c === b.length ? d : b[c].attachD;
+			if (to > from + 0.01) move('transit', slice(nd.pts, from, to), `Drive along cleared ${nd.label.toLowerCase()}`);
+			else if (to < from - 0.01) move('reverse', slice(nd.pts, from, to), `Back up along ${nd.label.toLowerCase()}`);
 		}
-		const rest: PNode[] = [];
-		for (const c of F.children) {
-			if (c.entry === 'spinhub') {
-				pivot(hub, c.h0, 'Spin on the cleared hub', true);
-				steps.push({ kind: 'plow', pts: c.pts, label: c.label });
-				move('reverse', c.pts.slice().reverse(), 'Back up to the hub');
-			} else rest.push(c);
+		// out along the target's branches
+		for (let i = c; i < b.length; i++) {
+			const nd = b[i],
+				to = i === b.length - 1 ? d : b[i + 1].attachD;
+			if (i === 0) pivot(hub, nd.h0, 'Spin on the cleared hub', true);
+			else if (nd.entry === 'spin') pivot(pointAt(b[i - 1].pts, nd.attachD).p, nd.h0, 'Spin on the cleared corridor');
+			move('transit', slice(nd.pts, 0, to), `Drive along cleared ${nd.label.toLowerCase()}`);
 		}
-		if (!rest.length) continue;
-		const par = F.parent,
-			ch = chain(par);
-		goOut(ch, rest[0].attachD);
-		let at = rest[0].attachD;
-		for (const c of rest) {
-			if (c.attachD > at + 0.01) move('transit', slice(par.pts, at, c.attachD), `Drive along cleared ${par.label.toLowerCase()}`);
-			else if (c.attachD < at - 0.01) move('reverse', slice(par.pts, at, c.attachD), `Back up along ${par.label.toLowerCase()}`);
-			at = c.attachD;
-			const pa = pointAt(par.pts, at);
-			if (c.entry === 'spin') pivot(pa.p, c.h0, 'Spin on the cleared corridor');
-			steps.push({ kind: 'plow', pts: c.pts, label: c.label, warn: c.warn });
-			move('reverse', c.pts.slice().reverse(), `Back up along ${c.label.toLowerCase()}`);
-			if (c.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
-		}
-		goBack(ch, at);
+		curNode = T;
+		curD = d;
 	}
+	function runPass(nd: PNode, second: boolean) {
+		goTo(nd.parent, nd.attachD);
+		const pa = nd.parent ? pointAt(nd.parent.pts, nd.attachD) : null;
+		if (!nd.parent) pivot(hub, nd.h0, 'Spin on the cleared hub', true);
+		else if (nd.entry === 'spin') pivot(pa!.p, nd.h0, 'Spin on the cleared corridor');
+		raw.push({ kind: 'plow', pts: nd.pts, label: (second ? 'Second pass: ' : '') + nd.label, warn: nd.warn, second });
+		move('reverse', nd.pts.slice().reverse(), `Back up along ${nd.label.toLowerCase()}`);
+		if (pa && nd.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
+	}
+
 	// Merge back-to-back spins and drop spins that don't change heading.
 	const seq: Step[] = [];
 	let hd: number | null = null;
-	for (const st of steps) {
-		if (st.kind === 'pivot') {
-			const prev = seq[seq.length - 1];
-			if (prev && prev.kind === 'pivot') {
-				seq.pop();
-				st.from = prev.from;
-				hd = prev.from ?? null;
+	function flush() {
+		for (const st of raw) {
+			if (st.kind === 'pivot') {
+				const prev = seq[seq.length - 1];
+				if (prev && prev.kind === 'pivot') {
+					seq.pop();
+					st.from = prev.from;
+					hd = prev.from ?? null;
+				}
+				if (hd !== null && Math.abs(wrap(st.heading! - hd)) < 1e-3) continue;
+				if (st.from == null) st.from = hd;
+				hd = st.heading!;
+				seq.push(st);
+				continue;
 			}
-			if (hd !== null && Math.abs(wrap(st.heading! - hd)) < 1e-3) continue;
-			if (st.from == null) st.from = hd;
-			hd = st.heading!;
+			const p = st.pts,
+				d = sub(p[p.length - 1], p[p.length - 2]);
+			hd = st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]);
 			seq.push(st);
-			continue;
 		}
-		const p = st.pts,
-			d = sub(p[p.length - 1], p[p.length - 2]);
-		hd = st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]);
-		seq.push(st);
+		raw.length = 0;
 	}
 
-	// ----- final coverage on a finer grid, stamped in execution order -----
-	let fc = Math.min(cell, 0.1);
-	while (((bb[2] - bb[0]) / fc) * ((bb[3] - bb[1]) / fc) > 400000) fc *= 1.4;
-	const G = makeGrid(A, fc);
-	seq.forEach((st, idx) => {
-		if (st.kind === 'plow') {
+	// ----- snow simulation: every plowing pass picks up the snow under its blade and throws it -----
+	const snow = new Float32Array(G.ins.length);
+	for (let k = 0; k < snow.length; k++) snow[k] = G.ins[k];
+	const total = G.nIn;
+	let snowOut = 0,
+		snowWrong = 0;
+	const st0 = G.cell * 0.6,
+		landR = 0.35;
+	const deposits = new Map<number, ThrowMark[]>(); // cell -> throws whose snow is lying there
+	function simulate(from: number) {
+		for (let idx = from; idx < seq.length; idx++) {
+			const st = seq[idx];
+			if (st.kind !== 'plow') continue;
 			st.idx = idx;
 			stamp(G, st.pts, hw, idx, false);
+			const marks: ThrowMark[] = [];
+			let along = 0,
+				carry = 0,
+				sinceThrow = 0,
+				left0 = 0,
+				right0 = 0;
+			for (let q = 1; q < st.pts.length; q++) {
+				const a = st.pts[q - 1],
+					e = sub(st.pts[q], a),
+					L = len(e);
+				if (L < 1e-9) continue;
+				const t = mul(e, 1 / L),
+					n = left(t),
+					h = angOf(t),
+					nu = Math.ceil(L / st0),
+					nv = Math.ceil((2 * hw) / st0);
+				for (let u = 1; u <= nu; u++) {
+					const c = add(a, mul(t, (L * u) / nu));
+					for (let v = 0; v <= nv; v++) {
+						const k = cellAt(G, add(c, mul(n, -hw + (2 * hw * v) / nv)));
+						if (k >= 0 && snow[k] > 0) {
+							carry += snow[k];
+							snow[k] = 0;
+							const dl = deposits.get(k);
+							if (dl) {
+								for (const m of dl)
+									if (m.pickedStep == null) {
+										m.pickedStep = idx;
+										m.pickedD = along + (L * u) / nu;
+									}
+								deposits.delete(k);
+							}
+						}
+					}
+					const ds = L / nu;
+					sinceThrow += ds;
+					if (sinceThrow < 0.4 && !(q === st.pts.length - 1 && u === nu)) continue;
+					// throw what the auger has picked up since the last throw
+					const dAlong = along + (L * u) / nu;
+					sinceThrow = 0;
+					// Aim the chute (30° to 150° either side of travel, three throw lengths) at the spot that
+					// gets the snow over a throw line, or failing that furthest toward one, never onto a wrong edge.
+					const here = Dat(c);
+					let best: { score: number; land: Pt; q: number; out: boolean; wrong: boolean; rel: number } | null = null;
+					for (const sg of [1, -1])
+						for (let deg = 30; deg <= 150; deg += 15)
+							for (const f of [1, 0.66, 0.4]) {
+								const rel = (sg * deg * Math.PI) / 180,
+									td = dir(h + rel),
+									r = P.throwDist * f,
+									land = add(c, mul(td, r));
+								const hit = rayHit(c, td, A);
+								let score: number, q: number, out = false, wrong = false;
+								if (hit.t < r) {
+									const ok = hit.kind === 'outer' && (!throwSet.size || throwSet.has(hit.edge!));
+									if (ok && !inside(land, A)) {
+										score = 1000 + f; // over the line; the full throw clears it best
+										q = 2;
+										out = true;
+									} else {
+										score = -1000;
+										q = -2;
+										wrong = true;
+									}
+								} else {
+									const kq = cellAt(G, land);
+									const cleared = kq >= 0 && G.clr[kq] >= 0 && G.clr[kq] < idx;
+									const gain = isFinite(here) ? here - Dat(land) : 0;
+									score = gain - (cleared ? 20 : 0) - (gain < 0 ? 100 : 0);
+									q = cleared ? -1 : 1;
+								}
+								if (!best || score > best.score) best = { score, land, q, out, wrong, rel };
+							}
+					const land = best!.land,
+						mark: ThrowMark = { d: dAlong, p: c, to: land, q: best!.q, amount: carry };
+					if (best!.rel > 0) left0 += carry;
+					else right0 += carry;
+					if (best!.out) snowOut += carry;
+					else if (best!.wrong) snowWrong += carry;
+					else {
+						// spread the clump over the cells round the landing spot
+						const ks: number[] = [];
+						for (let dx = -landR; dx <= landR + 1e-9; dx += G.cell)
+							for (let dy = -landR; dy <= landR + 1e-9; dy += G.cell) {
+								if (dx * dx + dy * dy > landR * landR) continue;
+								const kk = cellAt(G, [land[0] + dx, land[1] + dy]);
+								if (kk >= 0 && G.ins[kk]) ks.push(kk);
+							}
+						if (ks.length)
+							for (const kk of ks) {
+								snow[kk] += carry / ks.length;
+								const dl = deposits.get(kk);
+								if (dl) dl.push(mark);
+								else deposits.set(kk, [mark]);
+							}
+						else snowOut += carry; // lands just past a corner of the line
+					}
+					marks.push(mark);
+					carry = 0;
+				}
+				along += L;
+			}
+			st.throwMarks = marks;
+			st.chute = left0 >= right0 ? 'left' : 'right';
+			st.badThrow = marks.some((m) => m.q < 0 && m.amount > 0.05);
 		}
-	});
+	}
+
+	for (const nd of order) runPass(nd, false);
+	goTo(null, 0);
+	flush();
+	simulate(0);
+
+	// ----- second passes: re-plow cleared ground that got snow thrown back on it, far ones first -----
+	let secondPasses = 0;
+	const cellsOf = new Map<PNode, number[]>();
+	const swept = (nd: PNode) => {
+		let ks = cellsOf.get(nd);
+		if (!ks) {
+			const set = new Set<number>();
+			for (let q = 1; q < nd.pts.length; q++) {
+				const a = nd.pts[q - 1],
+					e = sub(nd.pts[q], a),
+					L = len(e);
+				if (L < 1e-9) continue;
+				const t = mul(e, 1 / L),
+					n = left(t),
+					nu = Math.ceil(L / st0),
+					nv = Math.ceil((2 * hw) / st0);
+				for (let u = 0; u <= nu; u++)
+					for (let v = 0; v <= nv; v++) {
+						const k = cellAt(G, add(add(a, mul(t, (L * u) / nu)), mul(n, -hw + (2 * hw * v) / nv)));
+						if (k >= 0 && G.ins[k]) set.add(k);
+					}
+			}
+			ks = [...set];
+			cellsOf.set(nd, ks);
+		}
+		return ks;
+	};
+	const minRedo = 0.25 / (G.cell * G.cell); // a quarter square metre of snow, at the original depth
+	for (let round = 0; round < 3; round++) {
+		const redo = order.filter((nd) => swept(nd).reduce((s0, k) => s0 + snow[k], 0) >= minRedo);
+		if (!redo.length) break;
+		// far from the throw line first again; parents keep their place before children
+		redo.sort((x, y) => dOf.get(y)! - dOf.get(x)!);
+		const start = seq.length;
+		for (const nd of redo) runPass(nd, true);
+		goTo(null, 0);
+		flush();
+		simulate(start);
+		secondPasses += redo.length;
+	}
+
 	let nClr = 0;
 	for (let q = 0; q < G.ins.length; q++) if (G.ins[q] && G.clr[q] >= 0) nClr++;
+	let snowLeft = 0;
+	for (let k = 0; k < snow.length; k++) if (G.ins[k]) snowLeft += snow[k];
 
 	let badSpin = 0,
 		fieldSpins = 0;
@@ -707,49 +1031,11 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	});
 	if (badSpin) warnings.push(`${badSpin} spins happen where the ground isn't fully cleared yet (red circles).`);
 
-	// ----- snow throw side for each plowing pass -----
-	let badThrow = 0,
-		plowN = 0;
-	for (const st of seq) {
-		if (st.kind !== 'plow') continue;
-		plowN++;
-		if (P.skipThrow) continue;
-		const samples: { p: Pt; t: Pt }[] = [];
-		for (let q = 1; q < st.pts.length; q++) {
-			const a = st.pts[q - 1],
-				e = sub(st.pts[q], a),
-				L = len(e);
-			if (L < 1e-6) continue;
-			const t = mul(e, 1 / L),
-				n = Math.max(1, Math.ceil(L));
-			for (let m = 0; m < n; m++) samples.push({ p: add(a, mul(t, ((m + 0.5) * L) / n)), t });
-		}
-		const evalSide = (sg: number) =>
-			samples.map(({ p, t }) => {
-				const nd = mul(left(t), sg),
-					q = add(p, mul(nd, P.throwDist)),
-					h = rayHit(p, nd, A);
-				if (h.t < P.throwDist && !inside(q, A)) {
-					if (h.kind === 'hole') return -2;
-					if (!throwSet.size) return 2;
-					return throwSet.has(h.edge!) ? 2 : -2;
-				}
-				const c = cellAt(G, q);
-				return c >= 0 && G.clr[c] >= 0 && G.clr[c] < st.idx! ? -1 : 1;
-			});
-		const L = evalSide(1),
-			Rr = evalSide(-1),
-			sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
-		const pick = sum(L) >= sum(Rr) ? 1 : -1,
-			qual = pick === 1 ? L : Rr;
-		st.chute = pick === 1 ? 'left' : 'right';
-		st.throwMarks = samples.map((sm, z) => ({ p: sm.p, to: add(sm.p, mul(left(sm.t), pick * Math.min(P.throwDist, 2.5))), q: qual[z] }));
-		if (qual.some((v) => v < 0)) {
-			st.badThrow = true;
-			badThrow++;
-		}
-	}
-	if (badThrow) warnings.push(`${badThrow} of ${plowN} passes throw some snow onto cleared ground, a no-go zone, or an edge that isn't a throw edge (red ticks).`);
+	const plowN = seq.filter((x) => x.kind === 'plow').length;
+	const badThrow = seq.filter((x) => x.badThrow).length;
+	if (!throwSet.size) warnings.push('No throw lines are marked, so snow is thrown toward the nearest edge. Mark throw edges to steer it.');
+	if (snowWrong / total > 0.01) warnings.push(`${Math.round((100 * snowWrong) / total)}% of the snow goes over an edge that isn't a throw line or into a no-go zone (red ticks). Usually the throw is longer than the gap to that edge.`);
+	if (snowLeft / total > 0.02) warnings.push(`${Math.round((100 * snowLeft) / total)}% of the snow is still on the ground at the end, mostly thrown back onto cleared ground.`);
 
 	const tight = seq.filter((x) => x.kind === 'plow' && x.warn).length;
 	if (tight) warnings.push(`${tight} branches near the hub need a curve tighter than your fresh-snow radius (red). Make the hub pad bigger.`);
@@ -789,7 +1075,11 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 			added,
 			ribAngle: (P.ribAngle * 180) / Math.PI,
 			badThrow,
-			badSpin
+			badSpin,
+			snowOut: snowOut / total,
+			snowWrong: snowWrong / total,
+			snowLeft: snowLeft / total,
+			secondPasses
 		}
 	};
 }
