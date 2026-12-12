@@ -479,9 +479,45 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	const throwSet = new Set(area.throwEdges ?? []);
 	const warnings: string[] = [];
 	if (A.outer.length < 3) return { error: 'Draw an area first.' };
-	if (!inside(entry, A)) return { error: 'The entry point must be inside the area and outside every no-go zone.' };
 	const centroid: Pt = mul(A.outer.reduce((m, p) => add(m, p), [0, 0] as Pt), 1 / A.outer.length);
+	// An entry on the edge or just outside it (on the dock path) is moved to where that path enters the area.
+	if (!inside(entry, A)) {
+		const from = dock && len(sub(entry, dock)) > 0.05 ? dock : null;
+		const v = from ? mul(sub(entry, from), 1 / len(sub(entry, from))) : null;
+		let moved: Pt | null = null;
+		if (from && v) {
+			for (let t = 0; t < len(sub(entry, from)) + 40; t += 0.05) {
+				const q = add(from, mul(v, t));
+				if (inside(q, A)) {
+					const q2 = add(q, mul(v, 0.3));
+					moved = inside(q2, A) ? q2 : q;
+					break;
+				}
+			}
+		}
+		if (!moved) {
+			// nearest point inside, searching outward in rings
+			for (let r = 0.1; r < 5 && !moved; r += 0.1)
+				for (let i = 0; i < 36; i++) {
+					const q = add(entry, mul(dir((i * Math.PI) / 18), r));
+					if (inside(q, A)) {
+						moved = q;
+						break;
+					}
+				}
+		}
+		if (!moved) return { error: 'The entry point is too far outside the area. Put it where the dock path comes into the area.' };
+		entry = moved;
+		warnings.push('The entry point was outside the area, so the path starts where the dock path crosses into it.');
+	}
 	const h0 = dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : angOf(sub(centroid, entry));
+	{
+		const first = rayHit(entry, dir(h0), A).t;
+		if (first < 2)
+			return {
+				error: `Driving straight in from the dock, the machine meets the edge after only ${(first / FT).toFixed(1)} ft. Move the dock or the entry point so the line from the dock through the entry runs into open ground.`
+			};
+	}
 
 	const s = P.width - P.overlap,
 		hw = P.width / 2,

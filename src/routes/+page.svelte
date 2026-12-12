@@ -143,7 +143,13 @@
 		const f = new LocalFrame(S.outer as LL[]);
 		frame = f;
 		const area = { outer: S.outer.map(f.toXY), holes: S.holes.map((h) => h.map(f.toXY)), throwEdges: [...S.throwEdges] };
-		const r = plan(area, f.toXY(S.hub as LL), opts(), S.dock ? f.toXY(S.dock as LL) : null);
+		let r: ReturnType<typeof plan>;
+		try {
+			r = plan(area, f.toXY(S.hub as LL), opts(), S.dock ? f.toXY(S.dock as LL) : null);
+		} catch (e) {
+			console.error(e);
+			r = { error: `The planner hit a problem with this shape (${e instanceof Error ? e.message : String(e)}). Try moving the entry point a little.` };
+		}
 		if ('error' in r) {
 			error = r.error;
 			mv?.drawPlan(null, null, showCov, showThrow);
@@ -659,6 +665,11 @@
 
 	<div class="mapwrap">
 		<div class="map" bind:this={mapEl}></div>
+		{#if error || (result && result.stats.coverage < 0.5)}
+			<div class="mapmsg">{error || `Only ${Math.round((result?.stats.coverage ?? 0) * 100)}% of the area is reached. ${result?.warnings[0] ?? ''}`}</div>
+		{:else if S.outer.length >= 3 && !S.hub}
+			<div class="mapmsg info">Tap Set entry, then tap where the dock path comes into the area.</div>
+		{/if}
 		{#if !tilesOk}<div class="nomap">The map imagery isn't loading. Check your connection, or switch to Street with the layers button.</div>{/if}
 		{#if !panelOpen}<button class="primary showpanel" onclick={() => (panelOpen = true)}>Show panel</button>{/if}
 	</div>
@@ -974,6 +985,22 @@
 		padding: 10px 12px;
 		border-radius: 8px;
 		font-size: 14px;
+	}
+	.mapmsg {
+		position: absolute;
+		left: 60px;
+		right: 60px;
+		top: 12px;
+		z-index: 1000;
+		background: #3a1820;
+		border: 1px solid var(--bad);
+		padding: 10px 12px;
+		border-radius: 8px;
+		font-size: 14px;
+	}
+	.mapmsg.info {
+		background: #13242f;
+		border-color: var(--ice);
 	}
 	.showpanel {
 		position: absolute;
