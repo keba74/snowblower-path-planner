@@ -16,7 +16,8 @@ export interface Params {
 export interface SiteState {
 	outer: LL[];
 	holes: LL[][];
-	hub: LL | null;
+	hub: LL | null; // entry point into the area
+	dock?: LL | null; // charging station, usually outside the area
 	throwEdges: number[];
 	params: Partial<Params>;
 }
@@ -49,7 +50,7 @@ function set(k: string, v: unknown) {
 	}
 }
 
-export const emptySite = (params: Partial<Params> = {}): SiteState => ({ outer: [], holes: [], hub: null, throwEdges: [], params });
+export const emptySite = (params: Partial<Params> = {}): SiteState => ({ outer: [], holes: [], hub: null, dock: null, throwEdges: [], params });
 
 export function normalise(s: Partial<SiteState> | null | undefined): SiteState {
 	return { ...emptySite(), ...(s ?? {}), params: { ...(s?.params ?? {}) } } as SiteState;

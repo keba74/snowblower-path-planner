@@ -3,7 +3,7 @@ import type { LL, LocalFrame } from './geo';
 import type { PlanResult, Pt } from './planner';
 import type { SiteState } from './store';
 
-export type Tool = 'area' | 'nogo' | 'hub' | 'throw' | null;
+export type Tool = 'area' | 'nogo' | 'hub' | 'dock' | 'throw' | null;
 
 export interface MapHandlers {
 	click(ll: LL): void;
@@ -13,6 +13,7 @@ export interface MapHandlers {
 	edgeToggled(i: number): void;
 	holeDeleted(i: number): void;
 	hubMoved(ll: LL, done: boolean): void;
+	dockMoved(ll: LL, done: boolean): void;
 	draftClosed(): void;
 }
 
@@ -128,8 +129,24 @@ export class MapView {
 					.on('click', () => i === 0 && h.draftClosed())
 			);
 		}
+		if (S.dock) {
+			if (S.hub) L.polyline([S.dock, S.hub], { color: C.ice, weight: 3, dashArray: '2 6', interactive: false }).addTo(this.gEdit);
+			const dm = L.marker(S.dock, { icon: this.icon('dock', 22), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
+			dm.bindTooltip('Dock');
+			dm.on('dragstart', () => (this.dragging = true));
+			dm.on('drag', () => {
+				const ll = dm.getLatLng();
+				h.dockMoved([ll.lat, ll.lng], false);
+			});
+			dm.on('dragend', () => {
+				this.dragging = false;
+				const ll = dm.getLatLng();
+				h.dockMoved([ll.lat, ll.lng], true);
+			});
+		}
 		if (S.hub) {
 			const m = L.marker(S.hub, { icon: this.icon('hubi', 20), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
+			m.bindTooltip('Entry point');
 			m.on('dragstart', () => (this.dragging = true));
 			m.on('drag', () => {
 				const ll = m.getLatLng();

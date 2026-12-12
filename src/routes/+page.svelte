@@ -34,7 +34,8 @@
 	const HINT: Record<string, string> = {
 		area: 'Tap each corner of the area. Tap the first point or press Finish to close it.',
 		nogo: 'Tap the corners of an obstacle to avoid. Right-click or long-press a no-go zone to delete it.',
-		hub: 'Tap inside the area where the machine starts (the dock). You can drag it later.',
+		hub: 'Tap just inside the area where the dock path comes in. You can drag it later.',
+		dock: 'Tap where the charging dock is, usually outside the area. The machine drives in from it in a straight line.',
 		throw: 'Tap the edges where snow may be thrown out (green). Tap again to remove.',
 		none: 'Drag white corners to adjust. Tap a small dot to add a corner. Right-click or long-press a corner to delete it.'
 	};
@@ -43,7 +44,7 @@
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow uses at least this radius.' },
 		{ k: 'ribAngle', label: 'Branch angle off a spine', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Smaller = gentler branching, longer drives.' },
-		{ k: 'pad', label: 'Cleared hub pad radius', unit: 'ft', min: 0, max: 15, step: 0.5, note: 'Short out-and-back runs that make room to spin at the dock.' },
+		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
 		{ k: 'margin', label: 'Stop short of edges by', unit: 'in', min: 0, max: 24, step: 1 },
 		{ k: 'throwDist', label: 'Snow throw distance', unit: 'ft', min: 3, max: 50, step: 1 },
@@ -77,7 +78,7 @@
 	function finish() {
 		const t = tool;
 		commitDraft();
-		setTool(t === 'area' && !S.hub ? 'hub' : null, true);
+		setTool(t === 'area' && !S.dock ? 'dock' : t === 'area' && !S.hub ? 'hub' : null, true);
 		changed();
 	}
 	function undoPoint() {
@@ -142,7 +143,7 @@
 		const f = new LocalFrame(S.outer as LL[]);
 		frame = f;
 		const area = { outer: S.outer.map(f.toXY), holes: S.holes.map((h) => h.map(f.toXY)), throwEdges: [...S.throwEdges] };
-		const r = plan(area, f.toXY(S.hub as LL), opts());
+		const r = plan(area, f.toXY(S.hub as LL), opts(), S.dock ? f.toXY(S.dock as LL) : null);
 		if ('error' in r) {
 			error = r.error;
 			mv?.drawPlan(null, null, showCov, showThrow);
@@ -415,7 +416,7 @@
 			[fmtFt(s.plowD), 'plowing forward'],
 			[fmtFt(s.revD), 'backing up on cleared snow'],
 			[fmtFt(s.trD), 'driving on cleared snow'],
-			[`${s.pivots - s.fieldSpins} / ${s.fieldSpins}`, 'spins at hub / on corridors'],
+			[`${s.pivots - s.fieldSpins} / ${s.fieldSpins}`, 'spins on the turning pad / on corridors'],
 			[`${Math.round(s.snowOut * 100)}%`, throwLabel],
 			[`${Math.round(s.snowLeft * 100)}%`, 'of the snow left on the ground'],
 			[`${s.passes}`, `plowing passes (${s.secondPasses} second passes)`],
@@ -436,6 +437,10 @@
 					} else if (tool === 'hub') {
 						S.hub = ll;
 						setTool(null, true);
+						changed();
+					} else if (tool === 'dock') {
+						S.dock = ll;
+						setTool(S.hub ? null : 'hub', true);
 						changed();
 					}
 				},
@@ -469,6 +474,14 @@
 				holeDeleted(i) {
 					S.holes = S.holes.filter((_, k) => k !== i);
 					changed();
+				},
+				dockMoved(ll, done) {
+					S.dock = ll;
+					if (done) changed();
+					else {
+						redrawShape();
+						schedule(true);
+					}
 				},
 				hubMoved(ll, done) {
 					S.hub = ll;
@@ -533,7 +546,10 @@
 			<button class:on={tool === 'nogo'} onclick={() => setTool('nogo')}>Add no-go zone</button>
 		</div>
 		<div class="row">
-			<button class:on={tool === 'hub'} onclick={() => setTool('hub')}>Set hub</button>
+			<button class:on={tool === 'dock'} onclick={() => setTool('dock')}>Set dock</button>
+			<button class:on={tool === 'hub'} onclick={() => setTool('hub')}>Set entry</button>
+		</div>
+		<div class="row">
 			<button class:on={tool === 'throw'} onclick={() => setTool('throw')}>Throw edges</button>
 		</div>
 		<div class="row">
@@ -546,7 +562,7 @@
 		<h2>3. Pattern</h2>
 		<div class="seg" role="radiogroup" aria-label="Pattern">
 			<button role="radio" aria-checked={p.mode === 'curves'} class:on={p.mode === 'curves'} onclick={() => setParam('mode', 'curves')}>
-				<b>Gentle curves</b><span>Spines from the hub with branching ribs on gentle arcs.</span>
+				<b>Gentle curves</b><span>Spines from the turning pad with branching ribs on gentle arcs.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'spin'} class:on={p.mode === 'spin'} onclick={() => setParam('mode', 'spin')}>
 				<b>Spin corridors</b><span>Wide cleared corridors, then straight lanes at 90° with spins on the corridor.</span>
@@ -569,7 +585,7 @@
 
 		<h2>4. Result {#if busy}<span class="busy">updating…</span>{/if}</h2>
 		{#if error}<div class="warn">{error}</div>{/if}
-		{#if !result && !error}<p class="hint">{S.outer.length < 3 ? 'Draw an area to see a path.' : 'Set the hub to see a path.'}</p>{/if}
+		{#if !result && !error}<p class="hint">{S.outer.length < 3 ? 'Draw an area to see a path.' : 'Set the entry point to see a path.'}</p>{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
 		</div>
@@ -635,7 +651,7 @@
 
 		<h2>Assumptions</h2>
 		<p class="assume">
-			The hub (dock spot) is already clear, so spinning there is safe. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
+			The machine drives straight in from the dock to the entry point on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
 			its whole 25 in radius circle cleared. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
 			sidewalks in the Yarbo app.
 		</p>
@@ -978,6 +994,12 @@
 		background: rgba(255, 255, 255, 0.55);
 		border: 1px solid #333;
 		border-radius: 50%;
+	}
+	:global(.dock) {
+		background: var(--plow);
+		border: 3px solid var(--bg);
+		border-radius: 4px;
+		box-shadow: 0 0 0 2px var(--plow);
 	}
 	:global(.hubi) {
 		background: var(--ice);

@@ -1,7 +1,8 @@
 // Coverage planner for a tracked snowblower. Local metres (x east, y north), radians.
 //
-// Two modes, both fully automatic after the hub pad:
-//  curves: spines straight out of the hub with herringbone ribs entered by gentle arcs, and
+// The machine drives in from the dock along an entry spine, never spinning until gentle pad ribs
+// have cleared room for it. Two modes, both fully automatic after that:
+//  curves: spines straight out of the turning pad with herringbone ribs entered by gentle arcs, and
 //          more rib families off any spine or rib.
 //  spin:   spin corridors (3 passes wide, side passes entered by gentle S-curves) with lanes at
 //          90° off them; the machine only spins on cleared corridor. Lanes can become corridors.
@@ -468,13 +469,19 @@ interface Family {
 
 type NodeInit = Omit<PNode, 'id' | 'len' | 'straightFrom'> & { straightFrom?: number };
 
-export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): PlanResult | { error: string } {
+/**
+ * entry: where the dock path enters the area. dock: the charging station, usually outside the area;
+ * the machine drives in from it in a straight line, so its heading at the entry is dock -> entry.
+ */
+export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	const P: PlanOptions = { ...DEFAULTS, ...opts };
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
 	const throwSet = new Set(area.throwEdges ?? []);
 	const warnings: string[] = [];
 	if (A.outer.length < 3) return { error: 'Draw an area first.' };
-	if (!inside(hub, A)) return { error: 'The hub must be inside the area and outside every no-go zone.' };
+	if (!inside(entry, A)) return { error: 'The entry point must be inside the area and outside every no-go zone.' };
+	const centroid: Pt = mul(A.outer.reduce((m, p) => add(m, p), [0, 0] as Pt), 1 / A.outer.length);
+	const h0 = dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : angOf(sub(centroid, entry));
 
 	const s = P.width - P.overlap,
 		hw = P.width / 2,
@@ -533,24 +540,46 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	};
 
 	// ----- generators -----
-	function padFamily() {
-		if (P.pad <= 0.05) return;
+	// The machine arrives from the dock heading h0 and can't spin yet. First spine: straight in.
+	let entrySpine: PNode | null = null;
+	let hub: Pt = entry; // the spin point, once a pad exists
+	let hubD = -1; // its distance along the entry spine, -1 while there is nowhere to spin
+	function entryFamily() {
 		family(null);
-		const n = Math.max(6, Math.ceil((2 * Math.PI * P.pad) / s));
-		for (let i = 0; i < n; i++) {
-			const h = P.rotation + (i * 2 * Math.PI) / n,
-				d = dir(h),
-				L = Math.min(P.pad, reach(hub, d));
-			if (L < 0.1) continue;
-			child({ kind: 'pad', pts: [hub, add(hub, mul(d, L))], parent: null, attachD: 0, entry: 'hub', h0: h, label: `Hub pad ray ${i + 1}` }, false);
-		}
+		const L = reach(entry, dir(h0));
+		entrySpine = child({ kind: 'spine', pts: [entry, add(entry, mul(dir(h0), Math.max(0.3, L)))], parent: null, attachD: 0, entry: 'hub', h0, label: 'Entry spine' }, false);
 		endFamily();
 	}
+	// Short gentle ribs off both sides of the entry spine, out and back, until a spin circle is clear.
+	function padFamily(Lp: number, ang: number) {
+		const sp = entrySpine!;
+		const step = s / Math.sin(ang);
+		const dMax = Math.min(sp.len - 0.1, 2 * Lp + R * Math.tan(ang / 2) + 2 * halfFoot);
+		for (const side of [1, -1]) {
+			family(sp);
+			const b = dir(h0 + side * ang);
+			for (let d = 0; d <= dMax; d += step) {
+				const ap = arc(pointAt(sp.pts, d).p, h0, side * ang, R),
+					E = ap[ap.length - 1];
+				if (!ap.every((p) => inside(p, A))) continue;
+				const L = Math.min(Lp, reach(E, b));
+				child({ kind: 'pad', pts: L > 0.05 ? ap.concat([add(E, mul(b, L))]) : ap, parent: sp, attachD: d, entry: 'arc', h0, straightFrom: polyLen(ap), label: `Turning pad rib ${side > 0 ? 'left' : 'right'}` }, false);
+			}
+			endFamily();
+		}
+	}
+	/** First point along the entry spine where the whole spin circle is cleared. */
+	function findSpin(): number {
+		const sp = entrySpine!;
+		for (let d = halfFoot; d <= sp.len; d += 0.1) if (spinOK(g, pointAt(sp.pts, d).p, halfFoot + g.cell)) return d;
+		return -1;
+	}
 	function rootLine(h: number, kind: NodeKind, label: string): PNode | null {
+		if (hubD < 0) return null;
 		const d = dir(h),
 			L = reach(hub, d);
 		if (L < 0.3) return null;
-		return child({ kind, pts: [hub, add(hub, mul(d, L))], parent: null, attachD: 0, entry: 'hub', h0: h, label }, false);
+		return child({ kind, pts: [hub, add(hub, mul(d, L))], parent: entrySpine, attachD: hubD, entry: 'spin', h0: h, label }, false);
 	}
 	// A rib family off the straight part of any spine or rib.
 	function ribs(par: PNode, side: number, ang: number) {
@@ -629,9 +658,31 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	};
 
 	// ----- plan: hub pad, then greedily add whatever reaches the most unplowed ground -----
-	// Candidates are new spines (or corridors) straight out of the hub in every direction, plus
+	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
 	// branch families off anything already plowed. Nothing is fixed in advance.
-	commit(padFamily);
+	commit(entryFamily);
+	// Widen the start until there is room to spin: try gentle pad ribs, longer each time.
+	for (const [Lp, angDeg] of [
+		[P.pad, 30],
+		[P.pad * 1.5, 30],
+		[P.pad * 1.5, 45],
+		[P.pad * 2.2, 45],
+		[P.pad * 3, 60]
+	]) {
+		let found = -1;
+		tryOut(() => {
+			padFamily(Lp, (angDeg * Math.PI) / 180);
+			found = findSpin();
+		});
+		if (found >= 0) {
+			commit(() => padFamily(Lp, (angDeg * Math.PI) / 180));
+			hubD = findSpin();
+			hub = pointAt(entrySpine!.pts, hubD).p;
+			break;
+		}
+	}
+	if (hubD < 0)
+		warnings.push('There is no room to spin near the entry, so new spines and corridors can only branch off the entry spine on gentle curves. Try a bigger turning pad or a smaller curve radius.');
 	const roots: PNode[] = [];
 	const used = new Set<string>();
 	const minGain = Math.max(0.4, 0.002 * g.nIn * cell * cell) / (cell * cell);
@@ -746,7 +797,7 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		const dl: PNode[] = [];
 		if (nd.parent) dl.push(nd.parent);
 		if (nd.kind === 'lane') for (const o of nodes) if (o.kind === 'side' && o.parent === nd.parent) dl.push(o);
-		if (nd.kind !== 'pad') for (const o of nodes) if (o.kind === 'pad') dl.push(o);
+		if (nd.kind !== 'pad' && nd !== entrySpine) for (const o of nodes) if (o.kind === 'pad') dl.push(o);
 		deps.set(nd, dl);
 	}
 	const done = new Set<PNode>(),
@@ -777,8 +828,11 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	const move = (kind: StepKind, pts: Pt[], label: string) => {
 		if (polyLen(pts) > 0.01) raw.push({ kind, pts, label });
 	};
-	const pivot = (at: Pt, heading: number, label: string, isHub = false) => raw.push({ kind: 'pivot', pts: [], at, heading, label, hub: isHub });
-	/** Drive from where the machine is to distance d on node T (T null: the hub). */
+	const pivot = (at: Pt, heading: number, label: string) => {
+		const onPad = hubD >= 0 && len(sub(at, hub)) < 0.05;
+		raw.push({ kind: 'pivot', pts: [], at, heading, label: onPad ? 'Spin on the turning pad' : label, hub: onPad });
+	};
+	/** Drive from where the machine is to distance d on node T (T null: the entry point). */
 	function goTo(T: PNode | null, d: number) {
 		const a = chain(curNode),
 			b = chain(T);
@@ -803,8 +857,7 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		for (let i = c; i < b.length; i++) {
 			const nd = b[i],
 				to = i === b.length - 1 ? d : b[i + 1].attachD;
-			if (i === 0) pivot(hub, nd.h0, 'Spin on the cleared hub', true);
-			else if (nd.entry === 'spin') pivot(pointAt(b[i - 1].pts, nd.attachD).p, nd.h0, 'Spin on the cleared corridor');
+			if (i > 0 && nd.entry === 'spin') pivot(pointAt(b[i - 1].pts, nd.attachD).p, nd.h0, 'Spin on the cleared corridor');
 			move('transit', slice(nd.pts, 0, to), `Drive along cleared ${nd.label.toLowerCase()}`);
 		}
 		curNode = T;
@@ -813,8 +866,7 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	function runPass(nd: PNode, second: boolean) {
 		goTo(nd.parent, nd.attachD);
 		const pa = nd.parent ? pointAt(nd.parent.pts, nd.attachD) : null;
-		if (!nd.parent) pivot(hub, nd.h0, 'Spin on the cleared hub', true);
-		else if (nd.entry === 'spin') pivot(pa!.p, nd.h0, 'Spin on the cleared corridor');
+		if (nd.parent && nd.entry === 'spin') pivot(pa!.p, nd.h0, 'Spin on the cleared corridor');
 		raw.push({ kind: 'plow', pts: nd.pts, label: (second ? 'Second pass: ' : '') + nd.label, warn: nd.warn, second });
 		move('reverse', nd.pts.slice().reverse(), `Back up along ${nd.label.toLowerCase()}`);
 		if (pa && nd.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
@@ -969,8 +1021,10 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		}
 	}
 
+	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 	for (const nd of order) runPass(nd, false);
 	goTo(null, 0);
+	if (dock) move('reverse', [entry, dock], 'Back up to the dock');
 	flush();
 	simulate(0);
 
@@ -1008,8 +1062,10 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 		// far from the throw line first again; parents keep their place before children
 		redo.sort((x, y) => dOf.get(y)! - dOf.get(x)!);
 		const start = seq.length;
+		if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 		for (const nd of redo) runPass(nd, true);
 		goTo(null, 0);
+		if (dock) move('reverse', [entry, dock], 'Back up to the dock');
 		flush();
 		simulate(start);
 		secondPasses += redo.length;
@@ -1023,8 +1079,8 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	let badSpin = 0,
 		fieldSpins = 0;
 	seq.forEach((st, idx) => {
-		if (st.kind !== 'pivot' || st.hub) return;
-		fieldSpins++;
+		if (st.kind !== 'pivot') return;
+		if (!st.hub) fieldSpins++;
 		// a little slack for grid rounding at the circle's rim
 		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx);
 		if (!st.ok) badSpin++;
@@ -1036,10 +1092,6 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	if (!throwSet.size) warnings.push('No throw lines are marked, so snow is thrown toward the nearest edge. Mark throw edges to steer it.');
 	if (snowWrong / total > 0.01) warnings.push(`${Math.round((100 * snowWrong) / total)}% of the snow goes over an edge that isn't a throw line or into a no-go zone (red ticks). Usually the throw is longer than the gap to that edge.`);
 	if (snowLeft / total > 0.02) warnings.push(`${Math.round((100 * snowLeft) / total)}% of the snow is still on the ground at the end, mostly thrown back onto cleared ground.`);
-
-	const tight = seq.filter((x) => x.kind === 'plow' && x.warn).length;
-	if (tight) warnings.push(`${tight} branches near the hub need a curve tighter than your fresh-snow radius (red). Make the hub pad bigger.`);
-	if (P.pad > 0.05 && P.pad < halfFoot) warnings.push(`The hub pad is smaller than the machine's spin circle (${(halfFoot / FT).toFixed(1)} ft radius).`);
 
 	let plowD = 0,
 		revD = 0,
@@ -1057,7 +1109,7 @@ export function plan(area: Area, hub: Pt, opts: Partial<PlanOptions> = {}): Plan
 	}
 	const unA = (G.nIn - nClr) * G.cell * G.cell;
 	if (unA > 0.5)
-		warnings.push(`About ${Math.round(unA / (FT * FT))} sq ft is not reached (red). Thin slivers along edges are normal; big patches need another hub or a looser curve limit.`);
+		warnings.push(`About ${Math.round(unA / (FT * FT))} sq ft is not reached (red). Thin slivers along edges are normal; big patches need a looser curve limit, another entry point, or spin corridors.`);
 
 	return {
 		steps: seq,
