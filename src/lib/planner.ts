@@ -790,10 +790,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		endFamily();
 	}
 	// Side passes at ±s entered by gentle S-curves: turns a centre line into a spin corridor.
-	function corridorSides(c: PNode) {
+	// With from/upto, only that stretch of the centre line is widened (enough for one spin spot).
+	function corridorSides(c: PNode, from = c.straightFrom, upto = Infinity, kind: NodeKind = 'side') {
 		family(c);
 		const phi = Math.acos(Math.max(-1, 1 - s / (2 * R)));
-		const st = pointAt(c.pts, c.straightFrom),
+		const st = pointAt(c.pts, from),
 			h = st.h;
 		for (const side of [1, -1]) {
 			const a1 = arc(st.p, h, side * phi, R),
@@ -801,12 +802,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				e = a2[a2.length - 1];
 			const ap = a1.concat(a2.slice(1));
 			if (!ap.every((p) => inside(p, A))) continue;
-			const L = reach(e, dir(h));
+			const along = (e[0] - st.p[0]) * Math.cos(h) + (e[1] - st.p[1]) * Math.sin(h);
+			const L = Math.min(reach(e, dir(h)), upto - from - along);
+			if (L < -0.05) continue;
 			child({
-				kind: 'side',
+				kind,
 				pts: L > 0.05 ? ap.concat([add(e, mul(dir(h), L))]) : ap,
 				parent: c,
-				attachD: c.straightFrom,
+				attachD: from,
 				entry: 'arc',
 				h0: h,
 				straightFrom: polyLen(ap),
@@ -882,8 +885,38 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		endFamily();
 	}
+	// Optimized lanes: where the lanes off one side of a corridor would be short stubs (each plowed,
+	// backed out of and spun at), more passes alongside the corridor clear that strip instead.
+	const BAND = 3;
+	function bands(c: PNode) {
+		const h = pointAt(c.pts, c.len).h;
+		for (const side of [1, -1]) {
+			const ls: number[] = [];
+			for (let d = c.straightFrom; d <= c.len; d += s) ls.push(reach(pointAt(c.pts, d).p, dir(h + (side * Math.PI) / 2)));
+			if (ls.length < 3) continue;
+			ls.sort((a, b) => a - b);
+			const med = ls[Math.floor(ls.length / 2)];
+			if (med > BAND || med < 1.5 * s) continue;
+			family(c);
+			const st = pointAt(c.pts, c.straightFrom);
+			for (let k = 2; k * s <= ls[ls.length - 1] + 0.05; k++) {
+				const o = k * s;
+				if (o > 1.9 * R) break;
+				const phi = Math.acos(Math.max(-1, 1 - o / (2 * R)));
+				const a1 = arc(st.p, h, side * phi, R),
+					a2 = arc(a1[a1.length - 1], h + side * phi, -side * phi, R),
+					e = a2[a2.length - 1],
+					ap = a1.concat(a2.slice(1));
+				if (!ap.every((p) => inside(p, A))) continue;
+				const L = reach(e, dir(h));
+				child({ kind: 'side', pts: L > 0.05 ? ap.concat([add(e, mul(dir(h), L))]) : ap, parent: c, attachD: c.straightFrom, entry: 'arc', h0: h, straightFrom: polyLen(ap), label: `Pass ${k} ${side > 0 ? 'left' : 'right'} of ${c.label.toLowerCase()}` });
+			}
+			endFamily();
+		}
+	}
 	const corridor = (c: PNode) => {
 		corridorSides(c);
+		if (strict) bands(c);
 		lanes(c);
 	};
 	// Optimized lanes: a turning strip across the far end of the lanes, reached along a widened lane.
@@ -911,8 +944,29 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
 	// branch families off anything already plowed. Nothing is fixed in advance.
 	commit(entryFamily);
+	// Optimized lanes: two short widening passes beside the entry spine make a spin spot for much
+	// less driving than a fan of pad ribs, where they fit.
+	if (P.mode === 'lanes') {
+		const sp = entrySpine!;
+		const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
+		const from = Math.min(0.5, sp.len / 4);
+		for (let up = from + sLen + 2 * halfFoot; up <= sp.len + 1e-6; up += 0.5) {
+			let found = -1;
+			tryOut(() => {
+				corridorSides(sp, from, up, 'pad');
+				found = findSpin();
+			});
+			if (found >= 0) {
+				commit(() => corridorSides(sp, from, up, 'pad'));
+				hubD = findSpin();
+				hub = pointAt(sp.pts, hubD).p;
+				for (const n of nodes) if (n.parent === sp && n.kind === 'pad') n.label = n.label.replace('Widening pass', 'Turning pad pass');
+				break;
+			}
+		}
+	}
 	// Widen the start until there is room to spin: try gentle pad ribs, longer each time.
-	for (const [Lp, angDeg] of [
+	for (const [Lp, angDeg] of hubD >= 0 ? [] : [
 		[P.pad, 30],
 		[P.pad * 1.5, 30],
 		[P.pad * 1.5, 45],
@@ -954,25 +1008,72 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				corridor(c);
 			});
 		}
-		// ...and on each side, the longest lane widened to reach a turning strip across the lane ends
-		const sidesDone = new Set<number>();
-		for (const c of [...roots]) {
+		// ...and for each lane direction, a long lane widened at its far end to reach a turning strip
+		// across the lane ends. Lanes that still end at the border with no strip to turn on would each
+		// be backed out of, so where enough of them are left, another strip goes across their ends.
+		const segX = (a: Pt[], b: Pt[]) => {
+			const [p, p2] = [a[0], a[a.length - 1]],
+				[q, q2] = [b[0], b[b.length - 1]];
+			const r = sub(p2, p),
+				u = sub(q2, q),
+				den = r[0] * u[1] - r[1] * u[0];
+			if (Math.abs(den) < 1e-9) return false;
+			const w = sub(q, p),
+				t1 = (w[0] * u[1] - w[1] * u[0]) / den,
+				t2 = (w[0] * r[1] - w[1] * r[0]) / den;
+			return t1 >= 0 && t1 <= 1 && t2 >= 0 && t2 <= 1;
+		};
+		const MINL = 6,
+			MINSUM = 40,
+			MAXS = 1;
+		const dirs: number[] = [];
+		for (const c of roots) {
 			const hc = pointAt(c.pts, c.len).h;
 			for (const side of [1, -1]) {
-				// collinear corridors share one strip per lane direction
-				const key = Math.round((((hc + (side * Math.PI) / 2) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) * 10);
-				if (sidesDone.has(key % 63)) continue;
-				const ls = nodes.filter((n) => n.parent === c && n.kind === 'lane' && n.pts.length === 2 && Math.abs(wrap(n.h0 - hc - (side * Math.PI) / 2)) < 0.1 && n.len >= 4);
-				if (!ls.length) continue;
+				const hl = hc + (side * Math.PI) / 2;
+				if (!dirs.some((x) => Math.abs(wrap(x - hl)) < 0.1)) dirs.push(hl);
+			}
+		}
+		for (const hl of dirs) {
+			const ls = nodes.filter((n) => roots.includes(n.parent!) && n.kind === 'lane' && n.pts.length === 2 && Math.abs(wrap(n.h0 - hl)) < 0.1 && n.len >= 4);
+			const strips: PNode[] = [];
+			for (let k = 0; k < MAXS && ls.length; k++) {
+				const open = ls.filter((n) => !nodes.some((o) => o.parent === n) && !strips.some((st) => segX(n.pts, st.pts)));
+				if (!open.length) break;
+				if (k > 0) {
+					const longOpen = open.filter((n) => n.len >= MINL);
+					if (longOpen.reduce((m, n) => m + n.len, 0) < MINSUM) break;
+				}
+				const pool = k > 0 ? open.filter((n) => n.len >= MINL) : open;
+				const maxL = Math.max(...pool.map((n) => n.len));
 				// a long one, near the turning pad
-				const maxL = Math.max(...ls.map((n) => n.len));
-				const con = ls.filter((n) => n.len >= 0.85 * maxL).reduce((a, b) => (b.attachD < a.attachD ? b : a));
-				if (nodes.some((o) => o.parent === con)) continue;
+				const con = pool.filter((n) => n.len >= 0.85 * maxL).reduce((a, b) => (len(sub(b.pts[0], hub)) < len(sub(a.pts[0], hub)) ? b : a));
 				used.add('c' + con.id);
 				con.label = `Way to the turning strip (${con.label.toLowerCase()})`;
-				commit(() => corridorSides(con));
+				// widen only the far end, where it spins onto the strip, if that leaves room to spin
+				const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
+				let from = con.straightFrom;
+				for (const f of [con.len - (sLen + 2 * halfFoot + 0.5), con.len - (sLen + 2 * halfFoot + 1.5)]) {
+					if (f <= con.straightFrom) break;
+					let ok = false;
+					tryOut(() => {
+						corridorSides(con, f);
+						for (let d = con.len; d >= f && !ok; d -= 0.1) {
+							const p = pointAt(con.pts, d).p;
+							ok = spinOK(g, p, halfFoot + g.cell) && circleIn(p);
+						}
+					});
+					if (ok) {
+						from = f;
+						break;
+					}
+				}
+				commit(() => corridorSides(con, from));
+				const n0 = nodes.length;
 				commit(() => stripAt(con));
-				sidesDone.add(key % 63);
+				const made = nodes.slice(n0).filter((n) => n.parent === con && n.kind === 'lane');
+				if (!made.length) break;
+				strips.push(...made);
 				added++;
 			}
 		}
