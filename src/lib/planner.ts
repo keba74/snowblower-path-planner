@@ -11,7 +11,7 @@
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
 export type Pt = [number, number];
-export type Mode = 'curves' | 'spin';
+export type Mode = 'curves' | 'spin' | 'lanes';
 
 export interface Area {
 	outer: Pt[];
@@ -106,6 +106,8 @@ export interface PlanStats {
 	snowWrong: number;
 	snowLeft: number;
 	secondPasses: number;
+	/** all spinning, in quarter turns */
+	turns: number;
 }
 
 export interface PlanResult {
@@ -242,6 +244,45 @@ export function arc(A: Pt, h: number, th: number, R: number): Pt[] {
 		pts: Pt[] = [];
 	for (let k = 0; k <= n; k++) pts.push(add(C, mul(dir(a0 + (th * k) / n), R)));
 	return pts;
+}
+
+/** Binary min-heap of (priority, value). */
+export class Heap {
+	private a: [number, number][] = [];
+	get size() {
+		return this.a.length;
+	}
+	push(p: number, v: number) {
+		const a = this.a;
+		a.push([p, v]);
+		let i = a.length - 1;
+		while (i > 0) {
+			const q = (i - 1) >> 1;
+			if (a[q][0] <= a[i][0]) break;
+			[a[q], a[i]] = [a[i], a[q]];
+			i = q;
+		}
+	}
+	pop(): number {
+		const a = this.a,
+			top = a[0],
+			last = a.pop()!;
+		if (a.length) {
+			a[0] = last;
+			let i = 0;
+			for (;;) {
+				const l = 2 * i + 1,
+					r = l + 1;
+				let m = i;
+				if (l < a.length && a[l][0] < a[m][0]) m = l;
+				if (r < a.length && a[r][0] < a[m][0]) m = r;
+				if (m === i) break;
+				[a[m], a[i]] = [a[i], a[m]];
+				i = m;
+			}
+		}
+		return top[1];
+	}
 }
 
 // ---------- coverage grid ----------
@@ -478,6 +519,55 @@ interface Family {
 type NodeInit = Omit<PNode, 'id' | 'len' | 'straightFrom'> & { straightFrom?: number };
 
 /**
+ * Lane direction with the fewest separate straight lanes (so the fewest turns) when the area is
+ * swept with parallel lines s apart; ties go to the shorter total length.
+ */
+function laneAngle(A: Shape, s: number): number {
+	let best = { n: Infinity, L: Infinity, th: 0 };
+	const polys = [A.outer, ...A.holes];
+	for (let deg = 0; deg < 180; deg += 5) {
+		const th = (deg * Math.PI) / 180,
+			d = dir(th),
+			n = left(d);
+		let lo = Infinity,
+			hi = -Infinity;
+		for (const p of A.outer) {
+			const v = p[0] * n[0] + p[1] * n[1];
+			lo = Math.min(lo, v);
+			hi = Math.max(hi, v);
+		}
+		let cnt = 0,
+			tot = 0;
+		for (let off = lo + s / 2; off < hi; off += s) {
+			const o = mul(n, off),
+				ts: number[] = [];
+			for (const poly of polys)
+				for (let i = 0; i < poly.length; i++) {
+					const a = poly[i],
+						b = poly[(i + 1) % poly.length],
+						e = sub(b, a),
+						den = cross(d, e);
+					if (Math.abs(den) < 1e-12) continue;
+					const w = sub(a, o),
+						t = cross(w, e) / den,
+						u = cross(w, d) / den;
+					if (u >= 0 && u < 1) ts.push(t);
+				}
+			ts.sort((x, y) => x - y);
+			for (let k = 0; k + 1 < ts.length; k += 2) {
+				const L = ts[k + 1] - ts[k];
+				if (L > 0.5) {
+					cnt++;
+					tot += L;
+				}
+			}
+		}
+		if (cnt < best.n || (cnt === best.n && tot < best.L - 1e-6)) best = { n: cnt, L: tot, th };
+	}
+	return best.th;
+}
+
+/**
  * entry: where the dock path enters the area. dock: the charging station, usually outside the area;
  * the machine drives in from it in a straight line, so its heading at the entry is dock -> entry.
  */
@@ -554,7 +644,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	const child = (init: NodeInit, optional = true): PNode | null => {
 		if (optional) {
 			const f = freshShare(g, init.pts, hw);
-			if (f.share < WORTH && f.area < 0.25) return null;
+			if (f.share < WORTH && f.area < (P.mode === 'lanes' ? 0.08 : 0.25)) return null;
 		}
 		const nd: PNode = { ...init, id: nextId++, len: polyLen(init.pts), straightFrom: init.straightFrom ?? 0 };
 		tGain += stamp(g, nd.pts, hw, nd.id, trial);
@@ -590,7 +680,9 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	let hubD = -1; // its distance along the entry spine, -1 while there is nowhere to spin
 	function entryFamily() {
 		family(null);
-		const L = reach(entry, dir(h0));
+		let L = reach(entry, dir(h0));
+		// optimized lanes plow the rest, so the entry spine only goes as far as the turning pad needs
+		if (P.mode === 'lanes') L = Math.min(L, Math.max(6, 2 * P.pad + R + 2 * halfFoot + 1));
 		entrySpine = child({ kind: 'spine', pts: [entry, add(entry, mul(dir(h0), Math.max(0.3, L)))], parent: null, attachD: 0, entry: 'hub', h0, label: 'Entry spine' }, false);
 		endFamily();
 	}
@@ -678,6 +770,23 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		}
 		endFamily();
 	}
+	/** the whole spin circle lies inside the area (no hanging over the border) */
+	function circleIn(p: Pt): boolean {
+		const r = halfFoot + 0.5 * g.cell;
+		const i0 = Math.floor((p[0] - r - g.x0) / g.cell),
+			i1 = Math.floor((p[0] + r - g.x0) / g.cell),
+			j0 = Math.floor((p[1] - r - g.y0) / g.cell),
+			j1 = Math.floor((p[1] + r - g.y0) / g.cell);
+		if (i0 < 0 || j0 < 0 || i1 >= g.nx || j1 >= g.ny) return false;
+		for (let j = j0; j <= j1; j++)
+			for (let i = i0; i <= i1; i++) {
+				const cx = g.x0 + (i + 0.5) * g.cell - p[0],
+					cy = g.y0 + (j + 0.5) * g.cell - p[1];
+				if (cx * cx + cy * cy <= r * r && !g.ins[j * g.nx + i]) return false;
+			}
+		return true;
+	}
+	const strict = P.mode === 'lanes';
 	// Lanes at 90° off a corridor, only where the spin circle is already cleared.
 	function lanes(c: PNode) {
 		family(c);
@@ -685,7 +794,39 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		let n = 0;
 		for (let d = c.straightFrom; d <= c.len + 1e-6; d += s) {
 			const p = pointAt(c.pts, d).p;
-			if (!spinOK(g, p, halfFoot + g.cell)) continue;
+			const can = (q: Pt) => spinOK(g, q, halfFoot + g.cell) && (!strict || circleIn(q));
+			if (!can(p)) {
+				// Optimized lanes: next to a border there is no room to spin, so spin a little further in
+				// and shift over on a gentle S-curve.
+				if (!strict) continue;
+				let d2 = -1;
+				for (let e = 0.1; e <= 2.5 && d2 < 0; e += 0.1)
+					for (const sg of [1, -1]) {
+						const dd = d + sg * e;
+						if (dd >= c.straightFrom && dd <= c.len && can(pointAt(c.pts, dd).p)) {
+							d2 = dd;
+							break;
+						}
+					}
+				if (d2 < 0) continue;
+				const p2 = pointAt(c.pts, d2).p,
+					shift = d - d2,
+					phi = Math.acos(Math.max(-1, 1 - Math.abs(shift) / (2 * R)));
+				for (const side of [1, -1]) {
+					const hl = h + (side * Math.PI) / 2;
+					const sg = Math.sign(left(dir(hl))[0] * dir(h)[0] * shift + left(dir(hl))[1] * dir(h)[1] * shift) || 1;
+					const a1 = arc(p2, hl, sg * phi, R),
+						a2 = arc(a1[a1.length - 1], hl + sg * phi, -sg * phi, R),
+						ap = a1.concat(a2.slice(1)),
+						e2 = ap[ap.length - 1];
+					if (!ap.every((q) => inside(q, A))) continue;
+					const L = reach(e2, dir(hl));
+					if (L < 0.4) continue;
+					n++;
+					child({ kind: 'lane', pts: ap.concat([add(e2, mul(dir(hl), L))]), parent: c, attachD: d2, entry: 'spin', h0: hl, straightFrom: polyLen(ap), label: `Lane ${n} off ${c.label.toLowerCase()}` });
+				}
+				continue;
+			}
 			for (const side of [1, -1]) {
 				const hl = h + (side * Math.PI) / 2,
 					L = reach(p, dir(hl));
@@ -700,6 +841,26 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		corridorSides(c);
 		lanes(c);
 	};
+	// Optimized lanes: a turning strip across the far end of the lanes, reached along a widened lane.
+	function stripAt(con: PNode) {
+		family(con);
+		const h = pointAt(con.pts, con.len).h;
+		const made: PNode[] = [];
+		for (let d = con.len; d >= con.straightFrom; d -= 0.1) {
+			const p = pointAt(con.pts, d).p;
+			if (!spinOK(g, p, halfFoot + g.cell) || !circleIn(p)) continue;
+			for (const side of [1, -1]) {
+				const hl = h + (side * Math.PI) / 2,
+					L = reach(p, dir(hl));
+				if (L < 1) continue;
+				const n = child({ kind: 'lane', pts: [p, add(p, mul(dir(hl), L))], parent: con, attachD: d, entry: 'spin', h0: hl, label: `Turning strip ${side > 0 ? 'left' : 'right'} of ${con.label.toLowerCase()}` }, false);
+				if (n) made.push(n);
+			}
+			break;
+		}
+		endFamily();
+		for (const m of made) corridorSides(m);
+	}
 
 	// ----- plan: hub pad, then greedily add whatever reaches the most unplowed ground -----
 	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
@@ -730,24 +891,64 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	const roots: PNode[] = [];
 	const used = new Set<string>();
 	const minGain = Math.max(0.4, 0.002 * g.nIn * cell * cell) / (cell * cell);
-	const rootStep = P.mode === 'spin' ? 10 : 7.5;
+	// Optimized lanes: corridors only across the lane direction, so lanes off them run straight and long.
+	const corr = P.mode !== 'curves';
+	const rootStep = P.mode === 'lanes' ? 180 : P.mode === 'spin' ? 10 : 7.5;
+	const rot = P.mode === 'lanes' ? laneAngle(A, s) + Math.PI / 2 : P.rotation;
 	let added = 0;
+	if (P.mode === 'lanes' && hubD >= 0) {
+		// a corridor straight across through the turning pad, lanes off it both ways...
+		for (const deg of [0, 180]) {
+			used.add('root' + deg);
+			commit(() => {
+				family(null);
+				const c = rootLine(rot + (deg * Math.PI) / 180, 'corridor', `Corridor ${roots.length + 1}`);
+				endFamily();
+				if (!c) return;
+				roots.push(c);
+				corridor(c);
+			});
+		}
+		// ...and on each side, the longest lane widened to reach a turning strip across the lane ends
+		const sidesDone = new Set<number>();
+		for (const c of [...roots]) {
+			const hc = pointAt(c.pts, c.len).h;
+			for (const side of [1, -1]) {
+				// collinear corridors share one strip per lane direction
+				const key = Math.round((((hc + (side * Math.PI) / 2) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) * 10);
+				if (sidesDone.has(key % 63)) continue;
+				const ls = nodes.filter((n) => n.parent === c && n.kind === 'lane' && n.pts.length === 2 && Math.abs(wrap(n.h0 - hc - (side * Math.PI) / 2)) < 0.1 && n.len >= 4);
+				if (!ls.length) continue;
+				// a long one, near the turning pad
+				const maxL = Math.max(...ls.map((n) => n.len));
+				const con = ls.filter((n) => n.len >= 0.85 * maxL).reduce((a, b) => (b.attachD < a.attachD ? b : a));
+				if (nodes.some((o) => o.parent === con)) continue;
+				used.add('c' + con.id);
+				con.label = `Way to the turning strip (${con.label.toLowerCase()})`;
+				commit(() => corridorSides(con));
+				commit(() => stripAt(con));
+				sidesDone.add(key % 63);
+				added++;
+			}
+		}
+	}
+	let minGainNow = minGain;
 	for (let it = 0; it < P.extra; it++) {
 		const cands: { key: string; b: () => void }[] = [];
 		for (let deg = 0; deg < 360; deg += rootStep) {
 			const key = 'root' + deg;
 			if (used.has(key)) continue;
-			const h = P.rotation + (deg * Math.PI) / 180;
+			const h = rot + (deg * Math.PI) / 180;
 			cands.push({
 				key,
 				b: () => {
 					family(null);
-					const name = P.mode === 'spin' ? `Corridor ${roots.length + 1}` : `Spine ${roots.length + 1}`;
-					const c = rootLine(h, P.mode === 'spin' ? 'corridor' : 'spine', name);
+					const name = corr ? `Corridor ${roots.length + 1}` : `Spine ${roots.length + 1}`;
+					const c = rootLine(h, corr ? 'corridor' : 'spine', name);
 					endFamily();
 					if (!c) return;
 					if (!trial) roots.push(c);
-					if (P.mode === 'spin') corridor(c);
+					if (corr) corridor(c);
 					else {
 						ribs(c, 1, P.ribAngle);
 						ribs(c, -1, P.ribAngle);
@@ -755,9 +956,10 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 				}
 			});
 		}
-		if (P.mode === 'spin') {
+		if (corr) {
 			for (const nd of nodes)
 				if (nd.kind === 'lane' && nd.len >= 2.5 && !used.has('c' + nd.id)) cands.push({ key: 'c' + nd.id, b: () => corridor(nd) });
+			if (strict) minGainNow = Math.max(minGain, 1 / (cell * cell)); // only for pockets of 1 m² or more
 		} else {
 			// gentle turns need shorter arcs, so they still fit where a wide curve would leave the area
 			const angs = [...new Set([10, 20, 30, 60, 90].map((d) => (d * Math.PI) / 180).concat(P.ribAngle))];
@@ -773,7 +975,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		let best: { gn: number; key: string; b: () => void } | null = null;
 		for (const c of cands) {
 			const gn = tryOut(c.b);
-			if (gn < minGain) used.add(c.key); // coverage only grows, so it never becomes worth it
+			if (gn < minGainNow) used.add(c.key); // coverage only grows, so it never becomes worth it
 			if (!best || gn > best.gn) best = { gn, ...c };
 		}
 		if ((!best || best.gn < minGain) && P.mode === 'curves' && P.spinFallback) {
@@ -788,11 +990,33 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 				if (!best || gn > best.gn) best = { gn, key, b };
 			}
 		}
-		if (!best || best.gn < minGain) break;
+		if (!best || best.gn < minGainNow) break;
 		used.add(best.key);
 		commit(best.b);
 		added++;
 	}
+	// Optimized lanes: pockets the lanes can't reach get gentle branches off any straight pass.
+	if (strict)
+		for (let it = 0; it < P.extra; it++) {
+			let best: { gn: number; key: string; b: () => void } | null = null;
+			const angs = [10, 20, 30, 45, 60, 90].map((d) => (d * Math.PI) / 180);
+			for (const nd of nodes) {
+				if (nd.kind === 'pad' || nd.len - nd.straightFrom < 1.5) continue;
+				for (const side of [1, -1])
+					for (const ang of angs) {
+						const key = `r${nd.id}:${side}:${ang.toFixed(3)}`;
+						if (used.has(key)) continue;
+						const b = () => ribs(nd, side, ang);
+						const gn = tryOut(b);
+						if (gn < minGain) used.add(key);
+						if (!best || gn > best.gn) best = { gn, key, b };
+					}
+			}
+			if (!best || best.gn < minGain) break;
+			used.add(best.key);
+			commit(best.b);
+			added++;
+		}
 
 	// ----- fine grid and distance to the nearest throw line, walking inside the area -----
 	let fc = Math.min(cell, 0.1);
@@ -835,7 +1059,8 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	// A pass can only run once everything it drives on is cleared: its parent, and for lanes the
 	// corridor's widening passes. The hub pad always comes first.
 	const dOf = new Map<PNode, number>();
-	for (const nd of nodes) dOf.set(nd, nd.kind === 'pad' ? Infinity : nodeD(nd));
+	const infra = (nd: PNode) => nd.kind === 'corridor' || nd.kind === 'side' || nodes.some((o) => o.parent === nd && o.kind === 'side');
+	for (const nd of nodes) dOf.set(nd, nd.kind === 'pad' ? Infinity : strict && infra(nd) ? 1e9 + nodeD(nd) : nodeD(nd));
 	const deps = new Map<PNode, PNode[]>();
 	for (const nd of nodes) {
 		const dl: PNode[] = [];
@@ -912,6 +1137,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		const pa = nd.parent ? pointAt(nd.parent.pts, nd.attachD) : null;
 		if (nd.parent && nd.entry === 'spin') pivot(pa!.p, nd.h0, 'Spin on the cleared corridor');
 		raw.push({ kind: 'plow', pts: nd.pts, label: (second ? 'Second pass: ' : '') + nd.label, warn: nd.warn, second });
+		stampE(nd.pts);
 		move('reverse', nd.pts.slice().reverse(), `Back up along ${nd.label.toLowerCase()}`);
 		if (pa && nd.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
 	}
@@ -941,6 +1167,299 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		}
 		raw.length = 0;
 	}
+
+	// ----- optimized lanes: drive anywhere over cleared ground, spin only where the circle is clear -----
+	// Ground cleared so far, in driving order. A spin needs its whole circle inside the area and
+	// cleared, since fresh snow on any side gets the machine stuck front or back.
+	const lanesMode = P.mode === 'lanes';
+	const E = makeGrid(A, cell);
+	const stampE = (pts: Pt[]) => {
+		// a cell counts as cleared only when the blade covers it, not just touches it
+		if (lanesMode) stamp(E, pts, hw - 0.5 * cell, 1, false);
+	};
+	const QUARTER = 3 * FT; // a 90° spin costs about as much battery as 3 ft of driving
+	const spinR = halfFoot + 0.5 * cell;
+	function spinIn(p: Pt): boolean {
+		if (hubD >= 0 && len(sub(p, hub)) < 0.05) return true; // the turning pad
+		const i0 = Math.floor((p[0] - spinR - E.x0) / E.cell),
+			i1 = Math.floor((p[0] + spinR - E.x0) / E.cell),
+			j0 = Math.floor((p[1] - spinR - E.y0) / E.cell),
+			j1 = Math.floor((p[1] + spinR - E.y0) / E.cell);
+		if (i0 < 0 || j0 < 0 || i1 >= E.nx || j1 >= E.ny) return false;
+		for (let j = j0; j <= j1; j++)
+			for (let i = i0; i <= i1; i++) {
+				const cx = E.x0 + (i + 0.5) * E.cell - p[0],
+					cy = E.y0 + (j + 0.5) * E.cell - p[1];
+				if (cx * cx + cy * cy > spinR * spinR) continue;
+				const k = j * E.nx + i;
+				if (!E.ins[k] || !isClear(E, k)) return false;
+			}
+		return true;
+	}
+	/** a straight drive whose whole track is already cleared */
+	function clearRun(a: Pt, b: Pt): boolean {
+		const L = len(sub(b, a)),
+			n = Math.max(1, Math.ceil(L / (E.cell * 0.7)));
+		const t = L > 1e-9 ? mul(sub(b, a), 1 / L) : ([1, 0] as Pt),
+			nn = left(t);
+		for (let i = 0; i <= n; i++) {
+			const c = add(a, mul(sub(b, a), i / n));
+			for (const o of [-0.8 * hw, 0, 0.8 * hw]) {
+				const k = cellAt(E, add(c, mul(nn, o)));
+				if (k < 0 || !E.ins[k] || !isClear(E, k)) return false;
+			}
+		}
+		return true;
+	}
+	/** Waypoints from a to b through spots where it can spin (A* on the grid), or null. */
+	function route(a: Pt, b: Pt): Pt[] | null {
+		if (len(sub(a, b)) < 0.05) return [a];
+		if (clearRun(a, b)) return [a, b];
+		const step = E.cell,
+			nx = E.nx,
+			ny = E.ny;
+		const id = (p: Pt) => Math.round((p[1] - E.y0) / step - 0.5) * nx + Math.round((p[0] - E.x0) / step - 0.5);
+		const ctr = (k: number): Pt => [E.x0 + ((k % nx) + 0.5) * step, E.y0 + (Math.floor(k / nx) + 0.5) * step];
+		const ok = new Map<number, boolean>();
+		const free = (k: number) => {
+			let v = ok.get(k);
+			if (v === undefined) ok.set(k, (v = spinIn(ctr(k))));
+			return v;
+		};
+		const s0 = id(a),
+			t0 = id(b);
+		const gS = new Map<number, number>([[s0, 0]]),
+			came = new Map<number, number>();
+		const open = new Heap();
+		open.push(len(sub(a, b)), s0);
+		const tb = ctr(t0);
+		while (open.size) {
+			const k = open.pop();
+			if (k === t0) break;
+			const i = k % nx,
+				j = Math.floor(k / nx);
+			for (let di = -1; di <= 1; di++)
+				for (let dj = -1; dj <= 1; dj++) {
+					if (!di && !dj) continue;
+					const ii = i + di,
+						jj = j + dj;
+					if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
+					const kk = jj * nx + ii;
+					if (kk !== t0 && !free(kk)) continue;
+					const ng = gS.get(k)! + Math.hypot(di, dj) * step;
+					if (ng < (gS.get(kk) ?? Infinity)) {
+						gS.set(kk, ng);
+						came.set(kk, k);
+						open.push(ng + len(sub(ctr(kk), tb)), kk);
+					}
+				}
+			if (gS.size > 60000) return null;
+		}
+		if (!came.has(t0)) return null;
+		const cells: Pt[] = [];
+		for (let k: number | undefined = t0; k !== undefined && k !== s0; k = came.get(k)) cells.unshift(ctr(k));
+		const pts: Pt[] = [a, ...cells.slice(0, -1), b];
+		const out: Pt[] = [pts[0]];
+		let i = 0;
+		while (i < pts.length - 1) {
+			let j = pts.length - 1;
+			while (j > i + 1 && !clearRun(pts[i], pts[j])) j--;
+			out.push(pts[j]);
+			i = j;
+		}
+		return out;
+	}
+	const spinCost = (a: number, b: number) => (Math.abs(wrap(b - a)) / (Math.PI / 2)) * QUARTER;
+	const mkPivot = (at: Pt, heading: number, label = 'Spin on cleared ground'): Step => {
+		const onPad = hubD >= 0 && len(sub(at, hub)) < 0.05;
+		return { kind: 'pivot', pts: [], at, heading, label: onPad ? 'Spin on the turning pad' : label, hub: onPad };
+	};
+	function poseAfter(list: Step[], p: Pt, h: number): { p: Pt; h: number } {
+		for (const st of list) {
+			if (st.kind === 'pivot') {
+				p = st.at!;
+				h = st.heading!;
+			} else if (st.pts.length >= 2) {
+				const a = st.pts[st.pts.length - 2],
+					b = st.pts[st.pts.length - 1];
+				p = b;
+				h = angOf(st.kind === 'reverse' ? sub(a, b) : sub(b, a));
+			}
+		}
+		return { p, h };
+	}
+	function costOf(list: Step[], h: number) {
+		let c = 0;
+		for (const st of list) {
+			if (st.kind === 'pivot') {
+				c += spinCost(h, st.heading!);
+				h = st.heading!;
+			} else if (st.pts.length >= 2) {
+				c += polyLen(st.pts);
+				h = poseAfter([st], st.pts[0], h).h;
+			}
+		}
+		return c;
+	}
+	let pose = { p: entry, h: h0 };
+	let lastPlow: Pt[] | null = null;
+	const syncPose = () => {
+		pose = poseAfter(raw.length ? raw : seq.slice(-1), pose.p, pose.h);
+	};
+	/** Drive from the current pose to T facing hT over cleared ground, or null when there's no way. */
+	function navPlan(T: Pt, hT: number): { steps: Step[]; cost: number } | null {
+		const { p, h } = pose;
+		const out: Step[] = [];
+		if (len(sub(T, p)) < 0.05) {
+			if (Math.abs(wrap(hT - h)) < 1e-3) return { steps: [], cost: 0 };
+		} else if (Math.abs(wrap(angOf(sub(T, p)) - h)) < 0.02 && Math.abs(wrap(hT - h)) < 0.02 && clearRun(p, T))
+			return { steps: [{ kind: 'transit', pts: [p, T], label: 'Drive on over cleared ground' }], cost: len(sub(T, p)) };
+		// where to turn: right here, or back along the pass just plowed, or straight back on cleared ground
+		let X: Pt | null = null;
+		if (spinIn(p)) X = p;
+		else {
+			const own = !!lastPlow && len(sub(lastPlow[lastPlow.length - 1], p)) < 0.05;
+			const track = own ? lastPlow!.slice().reverse() : [p, add(p, mul(dir(h), -15))];
+			const L = polyLen(track);
+			for (let d = 0.1; d <= L; d += 0.1) {
+				const q = pointAt(track, d).p;
+				if (!own && !clearRun(p, q)) break;
+				if (spinIn(q)) {
+					X = q;
+					out.push({ kind: 'reverse', pts: slice(track, 0, d), label: own ? 'Back up along the pass just plowed' : 'Back up on cleared ground' });
+					break;
+				}
+			}
+		}
+		if (!X) return null;
+		// where to line up: the target itself, or a spin spot behind it with cleared ground up to it
+		let Y: Pt | null = null;
+		if (spinIn(T)) Y = T;
+		else
+			for (let d = 0.1; d <= 8; d += 0.1) {
+				const q = add(T, mul(dir(hT), -d));
+				if (!clearRun(q, T)) break;
+				if (spinIn(q)) {
+					Y = q;
+					break;
+				}
+			}
+		if (!Y) return null;
+		const wp = route(X, Y);
+		if (!wp) return null;
+		for (let i = 1; i < wp.length; i++) {
+			if (len(sub(wp[i], wp[i - 1])) < 0.02) continue;
+			out.push(mkPivot(wp[i - 1], angOf(sub(wp[i], wp[i - 1]))));
+			out.push({ kind: 'transit', pts: [wp[i - 1], wp[i]], label: 'Drive over cleared ground' });
+		}
+		out.push(mkPivot(Y, hT));
+		if (Y !== T) out.push({ kind: 'transit', pts: [Y, T], label: 'Drive over cleared ground' });
+		return { steps: out, cost: costOf(out, h) };
+	}
+	/** The tree route (back out along parents, out along the target's), tried without driving it. */
+	function treeRoute(T: PNode | null, d: number) {
+		const n0 = raw.length,
+			cn = curNode,
+			cd = curD;
+		goTo(T, d);
+		const st = raw.splice(n0);
+		curNode = cn;
+		curD = cd;
+		return { steps: st, cost: costOf(st, pose.h) };
+	}
+	function apply(list: Step[]) {
+		for (const st of list) if (st.kind !== 'pivot' ? polyLen(st.pts) > 0.01 : true) raw.push(st);
+		if (list.length) lastPlow = null;
+		syncPose();
+	}
+	/** Reverse distance from the end of a just-plowed pass to the first spot where it can spin. */
+	function exitCost(pts: Pt[]) {
+		E.gen++;
+		stamp(E, pts, hw - 0.5 * cell, 1, true);
+		const L = polyLen(pts),
+			rv = pts.slice().reverse();
+		let c = L + QUARTER * 2;
+		for (let d = 0; d <= L; d += 0.2)
+			if (spinIn(pointAt(rv, d).p)) {
+				c = d;
+				break;
+			}
+		E.gen++;
+		return c;
+	}
+	function lanePass(nd: PNode, second: boolean) {
+		syncPose();
+		const pa = nd.parent ? pointAt(nd.parent.pts, nd.attachD) : null;
+		if (!pa || nd.kind === 'pad' || nd === entrySpine) return runPass(nd, second);
+		const label = (second ? 'Second pass: ' : '') + nd.label;
+		const hStart = nd.entry === 'spin' ? nd.h0 : pa.h;
+		// forward from where the pass leaves its parent, by the tree or straight over cleared ground
+		const tr = treeRoute(nd.parent, nd.attachD);
+		if (nd.entry === 'spin') {
+			tr.steps.push(mkPivot(pa.p, nd.h0, 'Spin on the cleared corridor'));
+			tr.cost = costOf(tr.steps, pose.h);
+		}
+		const nv = navPlan(pa.p, hStart);
+		const fwd = nv && nv.cost < tr.cost ? { ...nv, tree: false } : { ...tr, tree: true };
+		const fwdCost = fwd.cost + nd.len + exitCost(nd.pts);
+		// backward, for straight lanes: start on cleared ground near the far end and plow back to the parent
+		let bwd: { steps: Step[]; cost: number; Q: Pt; dQ: number } | null = null;
+		if (nd.kind === 'lane' && nd.pts.length === 2) {
+			const u = mul(sub(nd.pts[1], nd.pts[0]), 1 / nd.len);
+			for (let d = nd.len; d >= 1; d -= 0.1) {
+				const Q = add(nd.pts[0], mul(u, d));
+				if (!spinIn(Q)) continue;
+				const stub = nd.len - d;
+				const nq = navPlan(Q, stub > 0.1 ? angOf(u) : angOf(u) + Math.PI);
+				if (nq) bwd = { steps: nq.steps, cost: nq.cost + 2 * stub + (stub > 0.1 ? 2 * QUARTER : 0) + d, Q, dQ: d };
+				break;
+			}
+		}
+		if (bwd && bwd.cost < fwdCost) {
+			apply(bwd.steps);
+			const u = mul(sub(nd.pts[1], nd.pts[0]), 1 / nd.len),
+				stub = nd.len - bwd.dQ;
+			if (stub > 0.1) {
+				raw.push({ kind: 'plow', pts: [bwd.Q, nd.pts[1]], label: label + ' (far end)', warn: nd.warn, second });
+				stampE([bwd.Q, nd.pts[1]]);
+				raw.push({ kind: 'reverse', pts: [nd.pts[1], bwd.Q], label: `Back up along ${nd.label.toLowerCase()}` });
+				raw.push(mkPivot(bwd.Q, angOf(u) + Math.PI));
+			}
+			raw.push({ kind: 'plow', pts: [bwd.Q, nd.pts[0]], label, warn: nd.warn, second });
+			stampE([bwd.Q, nd.pts[0]]);
+			lastPlow = [bwd.Q, nd.pts[0]];
+			curNode = nd.parent;
+			curD = nd.attachD;
+			syncPose();
+			return;
+		}
+		if (fwd.tree) {
+			goTo(nd.parent, nd.attachD);
+			if (nd.entry === 'spin') pivot(pa.p, nd.h0, 'Spin on the cleared corridor');
+		} else apply(fwd.steps);
+		curNode = nd.parent;
+		curD = nd.attachD;
+		raw.push({ kind: 'plow', pts: nd.pts, label, warn: nd.warn, second });
+		stampE(nd.pts);
+		lastPlow = nd.pts;
+		curNode = nd;
+		curD = nd.len;
+		syncPose();
+	}
+	function goHome() {
+		if (lanesMode && hubD >= 0) {
+			syncPose();
+			const tr = treeRoute(entrySpine, hubD);
+			const nv = navPlan(hub, h0);
+			if (nv && nv.cost < tr.cost) {
+				apply(nv.steps);
+				curNode = entrySpine;
+				curD = hubD;
+			}
+		}
+		goTo(null, 0);
+	}
+	const pass = (nd: PNode, second: boolean) => (lanesMode ? lanePass(nd, second) : runPass(nd, second));
 
 	// ----- snow simulation: every plowing pass picks up the snow under its blade and throws it -----
 	const snow = new Float32Array(G.ins.length);
@@ -1066,8 +1585,30 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	}
 
 	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
-	for (const nd of order) runPass(nd, false);
-	goTo(null, 0);
+	if (lanesMode) {
+		// a pass whose spin spot isn't cleared yet waits until it is
+		const ready = (nd: PNode) => nd.entry !== 'spin' || !nd.parent || spinIn(pointAt(nd.parent.pts, nd.attachD).p);
+		const left0 = order.slice();
+		// Among passes about as far from a throw line as the farthest one left (within 2.5 m), take the
+		// one that starts nearest, so neighbouring lanes go one after another, back and forth.
+		while (left0.length) {
+			const ok = left0.filter((nd) => (deps.get(nd) ?? []).every((x) => !left0.includes(x)) && ready(nd));
+			let pick = left0[0];
+			if (ok.length) {
+				syncPose();
+				const top = Math.max(...ok.map((nd) => dOf.get(nd)!));
+				const near = (nd: PNode) => {
+					const a = nd.parent ? pointAt(nd.parent.pts, nd.attachD).p : nd.pts[0];
+					const b = nd.kind === 'lane' && nd.pts.length === 2 ? nd.pts[1] : a;
+					return Math.min(len(sub(a, pose.p)), len(sub(b, pose.p)));
+				};
+				pick = ok.filter((nd) => dOf.get(nd)! >= top - 2.5).reduce((x, y) => (near(y) < near(x) ? y : x));
+			}
+			left0.splice(left0.indexOf(pick), 1);
+			pass(pick, false);
+		}
+	} else for (const nd of order) pass(nd, false);
+	goHome();
 	if (dock) move('reverse', [entry, dock], 'Back up to the dock');
 	flush();
 	simulate(0);
@@ -1107,8 +1648,8 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 		redo.sort((x, y) => dOf.get(y)! - dOf.get(x)!);
 		const start = seq.length;
 		if (dock) move('transit', [dock, entry], 'Drive in from the dock');
-		for (const nd of redo) runPass(nd, true);
-		goTo(null, 0);
+		for (const nd of redo) pass(nd, true);
+		goHome();
 		if (dock) move('reverse', [entry, dock], 'Back up to the dock');
 		flush();
 		simulate(start);
@@ -1140,10 +1681,12 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	let plowD = 0,
 		revD = 0,
 		trD = 0,
-		piv = 0;
+		piv = 0,
+		turns = 0;
 	for (const st of seq) {
 		if (st.kind === 'pivot') {
 			piv++;
+			turns += Math.abs(wrap(st.heading! - (st.from ?? st.heading!))) / (Math.PI / 2);
 			continue;
 		}
 		const L = polyLen(st.pts);
@@ -1179,7 +1722,8 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 			snowOut: snowOut / total,
 			snowWrong: snowWrong / total,
 			snowLeft: snowLeft / total,
-			secondPasses
+			secondPasses,
+			turns
 		}
 	};
 }

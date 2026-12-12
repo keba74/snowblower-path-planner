@@ -215,8 +215,51 @@
 		fx?.set([], null);
 		fx?.draw(0, 1);
 	}
+	type Mode = Params['mode'];
+	function runMode(f: LocalFrame, areas: AreaState[], mode: Mode): RunResult {
+		return buildRun(
+			areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+			S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
+			S.dock ? f.toXY(S.dock as LL) : null,
+			runIds,
+			{ ...opts(), mode },
+			{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
+		);
+	}
+	// ---------- the three patterns side by side ----------
+	const MODES: { k: Mode; label: string }[] = [
+		{ k: 'curves', label: 'Gentle curves' },
+		{ k: 'spin', label: 'Spin corridors' },
+		{ k: 'lanes', label: 'Straight lanes' }
+	];
+	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
+	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
+	function scheduleCompare(f: LocalFrame, areas: AreaState[], main: RunResult) {
+		clearTimeout(cmpTimer);
+		compare = MODES.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : null }));
+		if (!main.steps.length) return (compare = []);
+		const todo = MODES.filter((m) => m.k !== p.mode);
+		const next = () => {
+			const m = todo.shift();
+			if (!m) return;
+			cmpTimer = setTimeout(() => {
+				let st: RunResult['stats'] | null = null;
+				try {
+					const r = runMode(f, areas, m.k);
+					st = r.steps.length ? r.stats : null;
+				} catch {
+					st = null;
+				}
+				compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
+				next();
+			}, 60);
+		};
+		next();
+	}
 	function replan() {
 		busy = false;
+		clearTimeout(cmpTimer);
+		compare = [];
 		stop();
 		result = null;
 		error = '';
@@ -227,14 +270,7 @@
 		frame = f;
 		let r: RunResult;
 		try {
-			r = buildRun(
-				areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
-				S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
-				S.dock ? f.toXY(S.dock as LL) : null,
-				runIds,
-				opts(),
-				{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
-			);
+			r = runMode(f, areas, p.mode);
 		} catch (e) {
 			console.error(e);
 			error = `The planner hit a problem (${e instanceof Error ? e.message : String(e)}). Try moving a pathway end a little.`;
@@ -250,6 +286,7 @@
 		}
 		mv?.drawPlan(r, f, showCov, showThrow);
 		buildTimeline();
+		scheduleCompare(f, areas, r);
 	}
 
 	// ---------- playback ----------
@@ -522,11 +559,11 @@
 			[fmtFt(s.plowD), 'plowing forward'],
 			[fmtFt(s.revD), 'backing up on cleared snow'],
 			[fmtFt(s.trD), 'driving on cleared snow'],
-			[`${s.pivots - s.fieldSpins} / ${s.fieldSpins}`, 'spins on the turning pad / on corridors'],
+			[`${s.pivots}`, `spins (${Math.round(s.turns)} quarter turns)`],
 			[`${Math.round(s.snowOut * 100)}%`, throwLabel],
 			[`${Math.round(s.snowLeft * 100)}%`, 'of the snow left on the ground'],
 			[`${s.passes}`, `plowing passes (${s.secondPasses} second passes)`],
-			[`${s.added}`, p.mode === 'spin' ? 'corridors added' : 'spines and branch groups added']
+			[`${s.added}`, p.mode === 'curves' ? 'spines and branch groups added' : 'corridors and strips added']
 		];
 	});
 
@@ -760,8 +797,11 @@
 			<button role="radio" aria-checked={p.mode === 'spin'} class:on={p.mode === 'spin'} onclick={() => setParam('mode', 'spin')}>
 				<b>Spin corridors</b><span>Wide cleared corridors, then straight lanes at 90° with spins on the corridor.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'lanes'} class:on={p.mode === 'lanes'} onclick={() => setParam('mode', 'lanes')}>
+				<b>Straight lanes (optimized)</b><span>Long straight lanes between a corridor and a turning strip. It turns on cleared ground instead of backing up, and backs up only where it can't turn.</span>
+			</button>
 		</div>
-		<p class="hint">Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.</p>
+		<p class="hint">{p.mode === 'lanes' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{#if p.mode === 'curves'}
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
@@ -779,6 +819,28 @@
 		<h2>5. Result {#if busy}<span class="busy">updating…</span>{/if}</h2>
 		{#if error}<div class="warn">{error}</div>{/if}
 		{#if !result?.steps.length && !error}<p class="hint">{!S.areas.length ? 'Draw an area to see a path.' : !S.dock ? 'Set the dock to see a path.' : 'Draw a pathway from the dock into an area to see a path.'}</p>{/if}
+		{#if compare.length}
+			<table class="cmp">
+				<thead><tr><th>Pattern</th><th>Battery*</th><th>Backing up</th><th>Spins</th><th>Cleared</th></tr></thead>
+				<tbody>
+					{#each compare as c (c.k)}
+						{@const best = Math.min(...compare.filter((x) => x.s).map((x) => x.s!.effort))}
+						<tr class:on={c.k === p.mode} onclick={() => setParam('mode', c.k)}>
+							<td>{c.label}</td>
+							{#if c.s}
+								<td class:best={c.s.effort === best}>{fmtFt(c.s.effort)}</td>
+								<td>{fmtFt(c.s.revD)}</td>
+								<td>{c.s.pivots}</td>
+								<td>{(c.s.coverage * 100).toFixed(1)}%</td>
+							{:else}
+								<td colspan="4" class="dim">working…</td>
+							{/if}
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. Tap a row to switch pattern.</p>
+		{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
 		</div>
@@ -1138,6 +1200,35 @@
 		border-radius: 8px;
 		padding: 8px;
 		font: inherit;
+	}
+	.cmp {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 13px;
+		margin: 6px 0 2px;
+	}
+	.cmp th {
+		text-align: left;
+		color: var(--dim);
+		font-weight: 500;
+		padding: 3px 4px;
+	}
+	.cmp td {
+		padding: 5px 4px;
+		border-top: 1px solid var(--line);
+	}
+	.cmp tr {
+		cursor: pointer;
+	}
+	.cmp tr.on td {
+		background: #1c3442;
+	}
+	.cmp td.best {
+		color: var(--ok);
+		font-weight: 600;
+	}
+	.cmp td.dim {
+		color: var(--dim);
 	}
 	.items {
 		list-style: none;

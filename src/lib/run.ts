@@ -6,7 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
-import { plan, inside, polyLen, spinOK, cellAt, arc, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
+import { plan, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
 
 export interface AreaXY {
 	id: string;
@@ -46,6 +46,10 @@ export interface RunStats {
 	snowLeft: number;
 	snowWrong: number;
 	badSpin: number;
+	/** all spinning, in quarter turns */
+	turns: number;
+	/** battery estimate: metres driven, with a 90° spin counted as 3 ft */
+	effort: number;
 }
 
 export interface RunResult {
@@ -131,43 +135,6 @@ function fillet(pts: Pt[], R: number): { pts: Pt[]; tight: boolean } {
 }
 
 /** Min-heap of (priority, value). */
-class Heap {
-	private a: [number, number][] = [];
-	get size() {
-		return this.a.length;
-	}
-	push(p: number, v: number) {
-		const a = this.a;
-		a.push([p, v]);
-		let i = a.length - 1;
-		while (i > 0) {
-			const q = (i - 1) >> 1;
-			if (a[q][0] <= a[i][0]) break;
-			[a[q], a[i]] = [a[i], a[q]];
-			i = q;
-		}
-	}
-	pop(): number {
-		const a = this.a,
-			top = a[0],
-			last = a.pop()!;
-		if (a.length) {
-			a[0] = last;
-			let i = 0;
-			for (;;) {
-				const l = 2 * i + 1,
-					r = l + 1;
-				let m = i;
-				if (l < a.length && a[l][0] < a[m][0]) m = l;
-				if (r < a.length && a[r][0] < a[m][0]) m = r;
-				if (m === i) break;
-				[a[m], a[i]] = [a[i], a[m]];
-				i = m;
-			}
-		}
-		return top[1];
-	}
-}
 
 function headingAtEnd(pts: Pt[]) {
 	return angOf(sub(pts[pts.length - 1], pts[pts.length - 2]));
@@ -191,7 +158,7 @@ export function buildRun(
 		warnings,
 		areas: [],
 		unreached: [...runSet].map((id) => byId.get(id)!.name),
-		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0 }
+		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0, turns: 0, effort: 0 }
 	};
 	if (!dock) {
 		warnings.push('Set the dock, then draw a pathway from it into an area.');
@@ -553,13 +520,17 @@ export function buildRun(
 	st.areaM2 = area;
 	st.pathD = pathD;
 	for (const x of seq) {
-		if (x.kind === 'pivot') st.pivots++;
+		if (x.kind === 'pivot') {
+			st.pivots++;
+			st.turns += Math.abs(wrap(x.heading! - (x.from ?? x.heading!))) / (Math.PI / 2);
+		}
 		else if (x.kind === 'plow') {
 			st.plowD += polyLen(x.pts);
 			st.passes++;
 		} else if (x.kind === 'reverse') st.revD += polyLen(x.pts);
 		else st.trD += polyLen(x.pts);
 	}
+	st.effort = st.plowD + st.revD + st.trD + st.turns * 0.9144;
 	for (const r of reports) if (plans.has(r.id) && !visited.has(r.id)) r.error = 'not reached over cleared ground';
 	for (const [id, { area }] of plans) if (!visited.has(id)) warnings.push(`“${area.name}” is planned but the robot can't get to it over cleared ground, so it is left out.`);
 	if (!plans.size && !unreached.length && runSet.size) warnings.push('None of the areas in this run could be planned.');
