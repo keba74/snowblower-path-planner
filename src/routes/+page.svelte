@@ -4,7 +4,7 @@
 	import { plan, FT, IN, DEFAULTS, polyLen, type PlanResult, type Pt, type Step } from '../lib/planner';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
-	import { SnowFx, type Throw } from '../lib/snowfx';
+	import { SnowFx, type Throw, type PlowSeg } from '../lib/snowfx';
 	import { PDEF, emptySite, normalise, loadLast, saveLast, hadLast, listSites, writeSites, type Params, type SiteState, type SavedSite } from '../lib/store';
 
 	let S = $state<SiteState>(emptySite());
@@ -220,6 +220,9 @@
 		});
 		out.sort((a, b) => a.t - b.t);
 		fx?.set(out, frame);
+		const segs: PlowSeg[] = TL.filter((e) => !e.pivot && result!.steps[e.si].kind === 'plow').map((e) => ({ t0: e.t0, t1: e.t1, a: e.a!, b: e.b! }));
+		const f = frame!;
+		fx?.setPlan(S.outer.map(f.toXY), S.holes.map((h) => h.map(f.toXY)), segs, DEFAULTS.width);
 	}
 
 	function poseAt(t: number) {
@@ -244,7 +247,10 @@
 			fx?.draw(0, 1);
 			return;
 		}
+		const watching = playing || tPos > 1e-3;
+		mv?.layers(showCov, showThrow, !watching);
 		if (fx) {
+			fx.cover = watching;
 			fx.enabled = showSnow;
 			fx.draw(tPos, 0.35 * Math.max(4, speed));
 		}
@@ -517,7 +523,7 @@
 	});
 
 	$effect(() => {
-		mv?.layers(showCov, showThrow);
+		mv?.layers(showCov, showThrow, !(playing || tPos > 1e-3));
 	});
 	$effect(() => {
 		// the map needs to know when the panel changes its size
@@ -631,6 +637,8 @@
 			}}
 		/>
 		<label class="check"><input type="checkbox" bind:checked={showSnow} onchange={showPose} /> Show thrown snow and the piles it leaves</label>
+		<p class="hint">While playing, the area shows as snow. Ground disappears from it as it is plowed, and orange lines show the passes still to come. Rewind to the start to see the whole plan again.</p>
+		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!result}>Back to the whole plan</button></div>
 		<p class="step">{stepText}</p>
 
 		<h2>6. Save</h2>

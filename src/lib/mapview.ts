@@ -225,9 +225,10 @@ export class MapView {
 		if (showThrow) this.gThrow.addTo(this.map);
 	}
 
-	layers(showCov: boolean, showThrow: boolean) {
-		if (this.cov) showCov ? this.cov.addTo(this.map) : this.map.removeLayer(this.cov);
-		showThrow ? this.gThrow.addTo(this.map) : this.map.removeLayer(this.gThrow);
+	layers(showCov: boolean, showThrow: boolean, showPath = true) {
+		if (this.cov) showCov && showPath ? this.cov.addTo(this.map) : this.map.removeLayer(this.cov);
+		showThrow && showPath ? this.gThrow.addTo(this.map) : this.map.removeLayer(this.gThrow);
+		for (const g of [this.gPath, this.gSpin]) showPath ? g.addTo(this.map) : this.map.removeLayer(g);
 	}
 
 	/** Draw the 42 x 28 in machine; p is the blower's front centre. */

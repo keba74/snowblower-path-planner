@@ -18,6 +18,14 @@ const PILE = 0.5; // metres per pile cell
  * Draws snow arcing out of the chute and piling up where it lands, on a canvas over the map.
  * State is a pure function of the playback position, so scrubbing backwards works.
  */
+/** A stretch of plowing on the playback timeline. */
+export interface PlowSeg {
+	t0: number;
+	t1: number;
+	a: Pt;
+	b: Pt;
+}
+
 export class SnowFx {
 	private map: Leaflet.Map;
 	private cv: HTMLCanvasElement;
@@ -26,7 +34,13 @@ export class SnowFx {
 	private frame: LocalFrame | null = null;
 	private lastT = 0;
 	private lastFlight = 1;
+	private outer: Pt[] = [];
+	private holes: Pt[][] = [];
+	private segs: PlowSeg[] = [];
+	private width = 0.61;
 	enabled = true;
+	/** Playback view: snow over the area, erased behind the blade, with the passes still to come drawn on it. */
+	cover = false;
 
 	constructor(map: Leaflet.Map) {
 		this.map = map;
@@ -40,6 +54,66 @@ export class SnowFx {
 	set(throws: Throw[], frame: LocalFrame | null) {
 		this.throws = throws;
 		this.frame = frame;
+	}
+
+	setPlan(outer: Pt[], holes: Pt[][], segs: PlowSeg[], width: number) {
+		this.outer = outer;
+		this.holes = holes;
+		this.segs = segs;
+		this.width = width;
+	}
+
+	private drawCover(t: number) {
+		const { ctx, map } = this,
+			F = this.frame!;
+		const px = (p: Pt) => map.latLngToContainerPoint(F.toLL(p));
+		const ring = (r: Pt[]) => {
+			r.forEach((p, i) => {
+				const c = px(p);
+				if (i) ctx.lineTo(c.x, c.y);
+				else ctx.moveTo(c.x, c.y);
+			});
+			ctx.closePath();
+		};
+		// fresh snow over the whole area
+		ctx.save();
+		ctx.beginPath();
+		ring(this.outer);
+		this.holes.forEach(ring);
+		ctx.fillStyle = 'rgba(244,250,255,0.82)';
+		ctx.fill('evenodd');
+		// erase what the blade has cleared so far
+		ctx.globalCompositeOperation = 'destination-out';
+		ctx.lineWidth = Math.max(2, this.width / this.metresPerPixel());
+		ctx.lineCap = 'butt';
+		ctx.lineJoin = 'round';
+		ctx.strokeStyle = '#000';
+		ctx.beginPath();
+		for (const s of this.segs) {
+			if (s.t0 >= t) continue;
+			const f = Math.min(1, (t - s.t0) / (s.t1 - s.t0 || 1));
+			const a = px(s.a),
+				b = px([s.a[0] + (s.b[0] - s.a[0]) * f, s.a[1] + (s.b[1] - s.a[1]) * f]);
+			ctx.moveTo(a.x, a.y);
+			ctx.lineTo(b.x, b.y);
+		}
+		ctx.stroke();
+		ctx.restore();
+		// passes still to come
+		ctx.save();
+		ctx.strokeStyle = 'rgba(255,122,26,0.9)';
+		ctx.lineWidth = 2;
+		ctx.beginPath();
+		for (const s of this.segs) {
+			if (s.t1 <= t) continue;
+			const f = s.t0 >= t ? 0 : (t - s.t0) / (s.t1 - s.t0 || 1);
+			const a = px([s.a[0] + (s.b[0] - s.a[0]) * f, s.a[1] + (s.b[1] - s.a[1]) * f]),
+				b = px(s.b);
+			ctx.moveTo(a.x, a.y);
+			ctx.lineTo(b.x, b.y);
+		}
+		ctx.stroke();
+		ctx.restore();
 	}
 
 	/** t: playback position; flight: how long a throw stays in the air, in the same units. */
@@ -57,7 +131,9 @@ export class SnowFx {
 		}
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		ctx.clearRect(0, 0, size.x, size.y);
-		if (!this.enabled || !this.frame || !this.throws.length) return;
+		if (!this.frame) return;
+		if (this.cover && this.outer.length) this.drawCover(t);
+		if (!this.enabled || !this.throws.length) return;
 		const F = this.frame;
 
 		// Piles: snow that has landed by now and hasn't been picked up again by a later pass.
