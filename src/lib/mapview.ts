@@ -3,7 +3,7 @@ import type { LL, LocalFrame } from './geo';
 import type { Grid, Pt, Step } from './planner';
 import type { SiteState } from './store';
 
-export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'throw' | null;
+export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | null;
 
 export interface MapHandlers {
 	click(ll: LL): void;
@@ -168,6 +168,9 @@ export class MapView {
 		if (S.dock) {
 			const dm = L.marker(S.dock, { icon: this.icon('dock', 22), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
 			dm.bindTooltip('Dock');
+			// the marker would swallow the tap, so a pathway can start on the dock
+			const dock = S.dock;
+			dm.on('click', () => tool && tool !== 'throw' && h.click(dock));
 			dm.on('dragstart', () => (this.dragging = true));
 			dm.on('drag', () => {
 				const ll = dm.getLatLng();

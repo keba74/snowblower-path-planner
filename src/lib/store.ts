@@ -125,7 +125,7 @@ export function normalise(raw: unknown): SiteState {
 				dock = [r.hub[0] + (dx / d) * 0.00003, r.hub[1] + (dy / d) * 0.00003];
 			}
 			s.dock = dock;
-			s.paths.push({ id: uid(), name: 'Dock path', pts: [dock, r.hub] });
+			s.paths.push({ id: 'dock-entry', name: 'Dock entry', pts: [dock, r.hub] });
 		}
 	}
 	return s;

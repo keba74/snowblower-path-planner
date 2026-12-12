@@ -31,6 +31,8 @@
 	let frame: LocalFrame | null = null;
 
 	const p = $derived<Params>({ ...PDEF, ...S.params });
+	const DOCK_ENTRY = 'dock-entry';
+	const dockEntry = $derived(S.paths.find((x) => x.id === DOCK_ENTRY) ?? null);
 	const active = $derived(S.areas.find((a) => a.id === S.activeArea) ?? null);
 	const activeRun = $derived(S.runs.find((r) => r.id === S.activeRun) ?? null);
 	const runIds = $derived(activeRun ? activeRun.areaIds.filter((id) => S.areas.some((a) => a.id === id)) : S.areas.map((a) => a.id));
@@ -38,7 +40,8 @@
 	const HINT: Record<string, string> = {
 		area: 'Tap each corner of the new area. Tap the first point or press Finish to close it.',
 		nogo: 'Tap the corners of an obstacle inside the selected area. Right-click or long-press a no-go zone to delete it.',
-		dock: 'Tap where the charging dock is. Only one area is reached straight from the dock; the rest by pathways.',
+		dock: 'Tap where the charging dock is. Then use Set dock entry to say where it drives into its area.',
+		entry: 'Tap the point inside the area where the robot drives in from the dock. It drives there straight, forward only.',
 		path: 'A pathway joins two areas, or the dock and an area. Tap its start, the bends and its end; ends just short of an area are carried in. Press Finish when done.',
 		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
 		none: 'Tap an area to select it. Drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
@@ -539,9 +542,24 @@
 						if (tool === 'path' && !draft.length && S.dock && metres(ll, S.dock) < 4) ll = [...S.dock] as LL;
 						draft = [...draft, ll];
 						redrawShape();
+					} else if (tool === 'entry') {
+						if (!S.dock) {
+							hint = 'Set the dock first, then the entry point.';
+							return;
+						}
+						const a = areaAt(ll);
+						if (!a) {
+							hint = 'Tap inside the area the robot drives into from the dock.';
+							return;
+						}
+						const entry = { id: DOCK_ENTRY, name: 'Dock entry', pts: [[...S.dock], ll] as LL[] };
+						S.paths = [entry, ...S.paths.filter((x) => x.id !== DOCK_ENTRY)];
+						setTool(null, true);
+						hint = `The robot drives from the dock straight into “${a.name}” here. Drag the yellow point to move it.`;
+						changed();
 					} else if (tool === 'dock') {
 						S.dock = ll;
-						setTool(null, true);
+						setTool(dockEntry ? null : 'entry', true);
 						changed();
 					}
 				},
@@ -665,6 +683,9 @@
 		<div class="row">
 			<button class:on={tool === 'area'} onclick={() => setTool('area')}>New area</button>
 			<button class:on={tool === 'dock'} onclick={() => setTool('dock')}>{S.dock ? 'Move dock' : 'Set dock'}</button>
+		</div>
+		<div class="row">
+			<button class:on={tool === 'entry'} onclick={() => setTool('entry')} disabled={!S.dock}>{dockEntry ? 'Move dock entry' : 'Set dock entry'}</button>
 		</div>
 		<div class="row">
 			<button class:on={tool === 'path'} onclick={() => setTool('path')}>New pathway</button>
