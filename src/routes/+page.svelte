@@ -39,7 +39,7 @@
 		area: 'Tap each corner of the new area. Tap the first point or press Finish to close it.',
 		nogo: 'Tap the corners of an obstacle inside the selected area. Right-click or long-press a no-go zone to delete it.',
 		dock: 'Tap where the charging dock is. Only one area is reached straight from the dock; the rest by pathways.',
-		path: 'Start a pathway at the dock or inside a cleared area, tap the bends, and end it inside the next area. Press Finish when done.',
+		path: 'A pathway joins two areas, or the dock and an area. Tap its start, the bends and its end; ends just short of an area are carried in. Press Finish when done.',
 		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
 		none: 'Tap an area to select it. Drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
 	};
@@ -106,13 +106,8 @@
 	function finish() {
 		const made = commitDraft();
 		changed();
-		if (made === 'area' && !S.dock) {
-			setTool('dock', true);
-			hint = 'Now tap where the charging dock is. ' + HINT.dock;
-		} else if (made === 'area' && !reachesArea(S.activeArea!)) {
-			setTool('path', true);
-			hint = 'Now draw a pathway into the new area, from the dock or from an area that already has one. ' + HINT.path;
-		} else setTool(null, true);
+		setTool(null, true);
+		if (made === 'area') hint = 'Area added. Pathways are separate: add them with New pathway whenever you like.';
 	}
 	const minDraft = $derived(tool === 'path' ? 2 : 3);
 	function undoPoint() {
@@ -145,14 +140,11 @@
 		return xy.find((s) => inside(q, s))?.a ?? null;
 	}
 	const endOf = (x: { pts: LL[] }) => areaAt(x.pts[x.pts.length - 1], x.pts[x.pts.length - 2]);
+	const startOf = (x: { pts: LL[] }) => areaAt(x.pts[0], x.pts[1]);
 	function endName(x: { pts: LL[] }, start: boolean) {
 		const ll = start ? x.pts[0] : x.pts[x.pts.length - 1];
 		if (start && S.dock && metres(ll, S.dock) < 3) return 'Dock';
-		return (start ? areaAt(ll) : endOf(x))?.name ?? (S.dock && metres(ll, S.dock) < 3 ? 'Dock' : 'nowhere');
-	}
-	/** true when some pathway ends in (or starts in) this area */
-	function reachesArea(id: string) {
-		return S.paths.some((x) => x.pts.length >= 2 && (areaAt(x.pts[0])?.id === id || endOf(x)?.id === id));
+		return (start ? startOf(x) : endOf(x))?.name ?? (S.dock && metres(ll, S.dock) < 3 ? 'Dock' : 'nowhere');
 	}
 	function selectArea(id: string) {
 		S.activeArea = id;
@@ -549,8 +541,7 @@
 						redrawShape();
 					} else if (tool === 'dock') {
 						S.dock = ll;
-						setTool(S.paths.length ? null : 'path', true);
-						if ((tool as Tool) === 'path') hint = 'Now draw the pathway from the dock into the first area. ' + HINT.path;
+						setTool(null, true);
 						changed();
 					}
 				},
@@ -695,7 +686,7 @@
 				<li class:on={a.id === S.activeArea}>
 					<input type="radio" name="area" checked={a.id === S.activeArea} onchange={() => selectArea(a.id)} aria-label={'Select ' + a.name} />
 					<input type="text" value={a.name} onchange={(e) => { a.name = (e.currentTarget as HTMLInputElement).value.trim() || a.name; changed(); }} aria-label="Area name" />
-					{#if !reachesArea(a.id)}<span class="tag bad" title="No pathway goes into this area">no pathway</span>{/if}
+					{#if result?.unreached.includes(a.name)}<span class="tag bad" title="No pathway in this run gets here">no way in</span>{/if}
 					<button class="x" onclick={() => deleteArea(a.id)} aria-label={'Delete ' + a.name}>✕</button>
 				</li>
 			{:else}
@@ -711,7 +702,7 @@
 					<button class="x" onclick={() => deletePath(x.id)} aria-label={'Delete ' + x.name}>✕</button>
 				</li>
 			{:else}
-				<li class="hint">No pathways yet. The first one goes from the dock into an area.</li>
+				<li class="hint">No pathways yet. Add as many as you like; each joins two areas or the dock and an area.</li>
 			{/each}
 		</ul>
 
@@ -852,8 +843,6 @@
 			<div class="mapmsg">{error}</div>
 		{:else if S.areas.length && !S.dock}
 			<div class="mapmsg info">Tap Set dock, then tap where the charging dock is.</div>
-		{:else if S.areas.length && !S.paths.length}
-			<div class="mapmsg info">Tap New pathway and draw it from the dock into the first area.</div>
 		{:else if result && !result.steps.length && result.warnings.length}
 			<div class="mapmsg">{result.warnings[0]}</div>
 		{:else if result?.unreached.length}

@@ -215,7 +215,10 @@ export function buildRun(
 	const links: Link[] = [];
 	for (const p0 of paths) {
 		if (p0.pts.length < 2) continue;
-		const p = { ...p0, pts: extendInto(p0.pts, areas) };
+		// both ends are carried into the area they stop short of, unless the start is at the dock
+		let pts = extendInto(p0.pts, areas);
+		if (len(sub(pts[0], dock)) >= 3) pts = extendInto(pts.slice().reverse(), areas).reverse();
+		const p = { ...p0, pts };
 		const a = nodeAt(p.pts[0], true),
 			b = nodeAt(p.pts[p.pts.length - 1], false);
 		if (!a || !b || a === b) {
