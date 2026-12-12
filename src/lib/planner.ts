@@ -11,7 +11,7 @@
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
 export type Pt = [number, number];
-export type Mode = 'curves' | 'spin' | 'lanes';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones';
 
 export interface Area {
 	outer: Pt[];
@@ -598,7 +598,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 }
 
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
-	if (opts.mode === 'lanes' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+	if ((opts.mode === 'lanes' || opts.mode === 'zones') && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// try the direction with the fewest lanes and the one across it; keep the one that clears
 		// more, or when they clear about the same, the one with less driving
 		const P0: PlanOptions = { ...DEFAULTS, ...opts };
@@ -618,6 +618,7 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 
 function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	const P: PlanOptions = { ...DEFAULTS, ...opts };
+	const laneLike = P.mode === 'lanes' || P.mode === 'zones';
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
 	const throwSet = new Set(area.throwEdges ?? []);
 	const warnings: string[] = [];
@@ -689,7 +690,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const child = (init: NodeInit, optional = true): PNode | null => {
 		if (optional) {
 			const f = freshShare(g, init.pts, hw);
-			if (f.share < WORTH && f.area < (P.mode === 'lanes' ? 0.08 : 0.25)) return null;
+			if (f.share < WORTH && f.area < (laneLike ? 0.08 : 0.25)) return null;
 		}
 		const nd: PNode = { ...init, id: nextId++, len: polyLen(init.pts), straightFrom: init.straightFrom ?? 0 };
 		tGain += stamp(g, nd.pts, hw, nd.id, trial);
@@ -727,7 +728,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		family(null);
 		let L = reach(entry, dir(h0));
 		// optimized lanes plow the rest, so the entry spine only goes as far as the turning pad needs
-		if (P.mode === 'lanes') L = Math.min(L, Math.max(6, 2 * P.pad + R + 2 * halfFoot + 1));
+		if (laneLike) L = Math.min(L, Math.max(6, 2 * P.pad + R + 2 * halfFoot + 1));
 		entrySpine = child({ kind: 'spine', pts: [entry, add(entry, mul(dir(h0), Math.max(0.3, L)))], parent: null, attachD: 0, entry: 'hub', h0, label: 'Entry spine' }, false);
 		endFamily();
 	}
@@ -834,7 +835,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 		return true;
 	}
-	const strict = P.mode === 'lanes';
+	const strict = laneLike;
 	// Lanes at 90° off a corridor, only where the spin circle is already cleared.
 	function lanes(c: PNode) {
 		family(c);
@@ -940,13 +941,199 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		for (const m of made) corridorSides(m);
 	}
 
+	// ----- Spin zones: a turning zone at every end of the lanes, so lanes turn at both ends -----
+	// The lanes are grouped by where they end: neighbouring lanes whose ends are within 3 m of each
+	// other share one zone across their ends (a slanted edge gets several). Each zone is reached
+	// forward along a lane from the turning pad or from a zone already made, carved where it arrives
+	// (back a little along its own track, out on a gentle bend beside it, so the whole spin circle is
+	// cleared), then stretched along the lane ends three passes wide.
+	function zonesSkeleton(laneH: number) {
+		const g0 = g;
+		const U = dir(laneH),
+			V = left(U);
+		const uOf = (p: Pt) => p[0] * U[0] + p[1] * U[1],
+			vOf = (p: Pt) => p[0] * V[0] + p[1] * V[1];
+		const at = (u: number, v: number): Pt => add(mul(U, u), mul(V, v));
+		const pts = A.outer.concat(...A.holes);
+		const us = pts.map(uOf),
+			vs = pts.map(vOf);
+		const u0 = Math.min(...us),
+			u1 = Math.max(...us),
+			v0 = Math.min(...vs),
+			v1 = Math.max(...vs);
+		type Grp = { end: number; items: Iv[]; minU: number; maxU: number; uc: number; vLo: number; vHi: number; halves?: { n: PNode; v: number; sgn: number }[] };
+		type Iv = { v: number; ua: number; ub: number; lo?: Grp; hi?: Grp };
+		const groups: Grp[] = [];
+		let prev: Iv[] = [];
+		const SPREAD = 3,
+			MINLEN = 2 * (hw + s) + 2 * halfFoot + 0.5;
+		for (let v = v0 + P.margin + hw; v <= v1 - P.margin - hw + 1e-6; v += s) {
+			const cur: Iv[] = [];
+			let a: number | null = null;
+			for (let u = u0; u <= u1 + 0.1; u += 0.1) {
+				const inn = u <= u1 && inside(at(u, v), A);
+				if (inn && a === null) a = u;
+				if (!inn && a !== null) {
+					const ua = a + P.margin + 0.05,
+						ub = u - 0.1 - P.margin;
+					if (ub - ua >= MINLEN) cur.push({ v, ua, ub });
+					a = null;
+				}
+			}
+			for (const iv of cur) {
+				for (const end of [-1, 1]) {
+					const x = end < 0 ? iv.ua : iv.ub;
+					let g: Grp | undefined;
+					for (const p of prev) {
+						const pg = end < 0 ? p.lo : p.hi;
+						if (!pg || Math.min(p.ub, iv.ub) - Math.max(p.ua, iv.ua) < 1) continue;
+						if (Math.max(pg.maxU, x) - Math.min(pg.minU, x) > SPREAD) continue;
+						g = pg;
+						break;
+					}
+					if (!g) {
+						g = { end, items: [], minU: x, maxU: x, uc: 0, vLo: v, vHi: v };
+						groups.push(g);
+					}
+					g.items.push(iv);
+					g.minU = Math.min(g.minU, x);
+					g.maxU = Math.max(g.maxU, x);
+					g.vHi = v;
+					if (end < 0) iv.lo = g;
+					else iv.hi = g;
+				}
+			}
+			prev = cur;
+		}
+		for (const g of groups) g.uc = g.end < 0 ? g.maxU + hw + s + 0.05 : g.minU - hw - s - 0.05;
+		const hasZone = (g: Grp) => (g.halves?.length ?? 0) > 0;
+		const okG = (g: Grp | undefined): g is Grp => !!g && g.items.length >= 8;
+
+		// the zone's centre pass, both ways along the lane ends from its spin spot, no further than its lanes
+		function zone(g: Grp, S: Pt, parent: PNode, attachD: number, kind: NodeKind, label: string) {
+			const vS = vOf(S);
+			family(parent);
+			const halves: { n: PNode; v: number; sgn: number }[] = [];
+			for (const sgn of [1, -1]) {
+				const lim = sgn > 0 ? g.vHi + halfFoot + 0.2 - vS : vS - (g.vLo - halfFoot - 0.2);
+				const L = Math.min(reach(S, mul(V, sgn)), lim);
+				if (L < 0.3) continue;
+				const hl = angOf(mul(V, sgn));
+				const n = child({ kind, pts: [S, add(S, mul(V, sgn * L))], parent, attachD, entry: 'spin', h0: hl, label: `${label} ${sgn > 0 ? 'left' : 'right'}` }, false);
+				if (n) halves.push({ n, v: vS, sgn });
+			}
+			endFamily();
+			for (const h of halves) corridorSides(h.n, h.n.straightFrom, h.n.len);
+			if (!trial) g.halves = halves;
+			return halves;
+		}
+		let nZ = 0;
+		// a lane out to group g's zone, widened at its far end, then the zone across the lane ends there
+		function reachZone(g: Grp, parent: PNode, attachD: number, start: Pt, vLine: number) {
+			const hU = g.end > 0 ? laneH : laneH + Math.PI;
+			const target = g.uc + g.end * 0.75;
+			const L = Math.min(reach(start, dir(hU)), Math.abs(target - uOf(start)));
+			if (L < 1) return false;
+			nZ++;
+			family(parent);
+			const con = child({ kind: 'lane', pts: [start, add(start, mul(dir(hU), L))], parent, attachD, entry: 'spin', h0: hU, label: `Way to spin zone ${nZ}` }, false);
+			endFamily();
+			if (!con) return false;
+			used.add('c' + con.id);
+			const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
+			const findS = (from: number) => {
+				for (let d = con.len; d >= from; d -= 0.1) {
+					const p = pointAt(con.pts, d).p;
+					if (spinOK(g0, p, halfFoot + g0.cell) && circleIn(p)) return d;
+				}
+				return -1;
+			};
+			let from = con.straightFrom;
+			for (const f of [con.len - (sLen + 2 * halfFoot + 0.5), con.len - (sLen + 2 * halfFoot + 1.5)]) {
+				if (f <= con.straightFrom) break;
+				let ok = false;
+				tryOut(() => {
+					corridorSides(con, f, con.len);
+					ok = findS(f) >= 0;
+				});
+				if (ok) {
+					from = f;
+					break;
+				}
+			}
+			corridorSides(con, from, con.len);
+			const dS = findS(con.straightFrom);
+			if (dS < 0) return true;
+			zone(g, pointAt(con.pts, dS).p, con, dS, 'corridor', `Spin zone ${nZ}`);
+			void vLine;
+			return true;
+		}
+		// first zones: from the turning pad
+		const uh = uOf(hub),
+			vh = vOf(hub);
+		let best: Iv | null = null;
+		for (const g of groups)
+			for (const iv of g.items)
+				if (iv.ua - 0.5 <= uh && uh <= iv.ub + 0.5 && (!best || Math.abs(iv.v - vh) < Math.abs(best.v - vh))) best = iv;
+		const queue: Grp[] = [];
+		if (best) {
+			for (const g of [best.lo, best.hi]) {
+				if (!okG(g) || g.halves) continue;
+				if (Math.abs(uh - g.uc) <= 2.5) {
+					nZ++;
+					commit(() => {
+						const hs = zone(g, hub, entrySpine!, hubD, 'corridor', `Spin zone ${nZ}`);
+						for (const h of hs) roots.push(h.n);
+					});
+					used.add('root0');
+					used.add('root180');
+				} else commit(() => reachZone(g, entrySpine!, hubD, hub, vh));
+				if (hasZone(g)) queue.push(g);
+			}
+		}
+		// then every zone reachable along a lane from a zone already made
+		while (queue.length) {
+			const X = queue.shift()!;
+			const ys = new Set<Grp>();
+			for (const iv of X.items) {
+				const Y = X.end < 0 ? iv.hi : iv.lo;
+				if (okG(Y) && !Y.halves) ys.add(Y);
+			}
+			for (const Y of ys) {
+				if (Y.halves) continue;
+				// the shared lane nearest X's spin spot that a zone half reaches
+				let pickC: { h: PNode; d: number; v: number } | null = null;
+				for (const iv of X.items) {
+					if ((X.end < 0 ? iv.hi : iv.lo) !== Y) continue;
+					for (const h of X.halves!) {
+						const d = (iv.v - h.v) * h.sgn;
+						if (d < 0 || d > h.n.len) continue;
+						if (!pickC || d < pickC.d) pickC = { h: h.n, d, v: iv.v };
+					}
+				}
+				if (!pickC) continue;
+				const c = pickC;
+				commit(() => reachZone(Y, c.h, c.d, pointAt(c.h.pts, c.d).p, c.v));
+				if (hasZone(Y)) queue.push(Y);
+			}
+		}
+		// lanes off every zone (and passes along it instead of short stubs behind it)
+		for (const g of groups)
+			for (const h of g.halves ?? [])
+				commit(() => {
+					bands(h.n);
+					lanes(h.n);
+				});
+		added += nZ;
+	}
+
 	// ----- plan: hub pad, then greedily add whatever reaches the most unplowed ground -----
 	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
 	// branch families off anything already plowed. Nothing is fixed in advance.
 	commit(entryFamily);
 	// Optimized lanes: two short widening passes beside the entry spine make a spin spot for much
 	// less driving than a fan of pad ribs, where they fit.
-	if (P.mode === 'lanes') {
+	if (laneLike) {
 		const sp = entrySpine!;
 		const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
 		const from = Math.min(0.5, sp.len / 4);
@@ -992,10 +1179,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const minGain = Math.max(0.4, 0.002 * g.nIn * cell * cell) / (cell * cell);
 	// Optimized lanes: corridors only across the lane direction, so lanes off them run straight and long.
 	const corr = P.mode !== 'curves';
-	const rootStep = P.mode === 'lanes' ? 180 : P.mode === 'spin' ? 10 : 7.5;
-	const rot = P.mode === 'lanes' ? (P.laneDir ?? laneAngle(A, s)) + Math.PI / 2 : P.rotation;
+	const rootStep = laneLike ? 180 : P.mode === 'spin' ? 10 : 7.5;
+	const rot = laneLike ? (P.laneDir ?? laneAngle(A, s)) + Math.PI / 2 : P.rotation;
 	let added = 0;
-	if (P.mode === 'lanes' && hubD >= 0) {
+	if (P.mode === 'zones' && hubD >= 0) zonesSkeleton(rot - Math.PI / 2);
+	else if (P.mode === 'lanes' && hubD >= 0) {
 		// a corridor straight across through the turning pad, lanes off it both ways...
 		for (const deg of [0, 180]) {
 			used.add('root' + deg);
@@ -1317,7 +1505,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// ----- optimized lanes: drive anywhere over cleared ground, spin only where the circle is clear -----
 	// Ground cleared so far, in driving order. A spin needs its whole circle inside the area and
 	// cleared, since fresh snow on any side gets the machine stuck front or back.
-	const lanesMode = P.mode === 'lanes';
+	const lanesMode = laneLike;
 	const E = makeGrid(A, cell);
 	// spins are checked on the fine grid, the same way the finished plan is checked
 	const Ef = lanesMode ? makeGrid(A, G.cell) : E;

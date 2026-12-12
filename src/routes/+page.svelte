@@ -226,11 +226,12 @@
 			{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
 		);
 	}
-	// ---------- the three patterns side by side ----------
+	// ---------- the patterns side by side ----------
 	const MODES: { k: Mode; label: string }[] = [
 		{ k: 'curves', label: 'Gentle curves' },
 		{ k: 'spin', label: 'Spin corridors' },
-		{ k: 'lanes', label: 'Straight lanes' }
+		{ k: 'lanes', label: 'Straight lanes' },
+		{ k: 'zones', label: 'Spin zones' }
 	];
 	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -801,8 +802,11 @@
 			<button role="radio" aria-checked={p.mode === 'lanes'} class:on={p.mode === 'lanes'} onclick={() => setParam('mode', 'lanes')}>
 				<b>Straight lanes (optimized)</b><span>Long straight lanes between a corridor and a turning strip. It turns on cleared ground instead of backing up, and backs up only where it can't turn.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'zones'} class:on={p.mode === 'zones'} onclick={() => setParam('mode', 'zones')}>
+				<b>Spin zones</b><span>A cleared spin zone at each end of the lanes, carved where it arrives and stretched along the lane ends, so lanes turn at both ends.</span>
+			</button>
 		</div>
-		<p class="hint">{p.mode === 'lanes' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		<p class="hint">{p.mode === 'lanes' || p.mode === 'zones' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{#if p.mode === 'curves'}
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
