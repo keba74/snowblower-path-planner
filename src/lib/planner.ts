@@ -3361,7 +3361,6 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			return pl ? slice(best.pts, 0, pl.d1) : null;
 		};
 		let unmade = 0;
-		const leftover: Sg[] = [];
 		const corridor = (g: (typeof cp.groups)[number], iz: number) => {
 			const Z1 = g.zones[iz],
 				Z2 = g.zones.length > 1 ? g.zones[1 - iz] : null;
@@ -3374,7 +3373,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			spots.push(Z1);
 			const orient = (pl: Pt[]) => (len(sub(pl[0], Z1)) <= len(sub(pl[pl.length - 1], Z1)) ? pl : pl.slice().reverse());
-			g.passes.forEach((pl0, k) => {
+			const mine: Sg[] = [];
+			g.passes.forEach((pl0raw, k) => {
+				const pl0 = stretch(pl0raw);
 				let r = reach(orient(pl0), Rz, false, 0.08) ?? reach(orient(pl0), Rz);
 				if (!r && k > 0) r = reach(orient(pl0).slice().reverse(), Rz, false, 0.08) ?? reach(orient(pl0).slice().reverse(), Rz);
 				if (!r) {
@@ -3384,7 +3385,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				apply(r.steps);
 				syncPose();
 				const pl = green(r.pts, 'Spin corridor pass');
-				if (r.rest) leftover.push({ pts: r.rest, label: 'Spin corridor pass', stage: 0, tint: 'green' });
+				if (r.rest) mine.push({ pts: r.rest, label: 'Spin corridor pass', stage: 0, tint: 'green' });
 				// the middle pass ends where the partner zone goes: carve it there
 				if (k === 0 && pl && Z2 && !roomAt(Z2)) {
 					if (fan(Z2, slice(r.pts, 0, pl.d1))) spots.push(Z2);
@@ -3393,6 +3394,49 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					}
 				}
 			});
+			// finish it before going on: the bits left where a pass started partway along, then more
+			// passes alongside the first three wherever snow is left in the corridor or its zones
+			const [pa, pb] = [g.passes[1], g.passes[2]];
+			if (pa && pb && pa.length === pb.length)
+				for (const t of [0.5, 0, 1, 0.25, 0.75, -0.3, 1.3])
+					mine.push({ pts: stretch(pa.map((q, i) => add(q, mul(sub(pb[i], q), t)))), label: 'Spin corridor: clearing what is left', stage: 0, tint: 'green' });
+			for (let round = 0; round < 2; round++)
+				for (const x of mine) {
+					const snowy = (q: Pt[]) => {
+						const fr = freshRange(q);
+						return fr && fr[1] - fr[0] > 0.3 ? fr : null;
+					};
+					if (!snowy(x.pts)) continue;
+					const r = reach(orient(x.pts), Rz, false, 0.08) ?? reach(orient(x.pts).slice().reverse(), Rz, false, 0.08) ?? reach(orient(x.pts), Rz) ?? reach(orient(x.pts).slice().reverse(), Rz);
+					if (!r || !freshRange(r.pts)) continue;
+					apply(r.steps);
+					syncPose();
+					green(r.pts, x.label);
+					if (r.rest) x.pts = r.rest;
+				}
+		};
+		// a corridor pass runs on past the outer lanes to the corridor's ends, as far as the edge allows
+		const stretch = (pl: Pt[]) => {
+			if (pl.length < 2) return pl;
+			const out = pl.slice();
+			for (const end of [0, 1]) {
+				const a = end ? out[out.length - 1] : out[0],
+					b = end ? out[out.length - 2] : out[1],
+					v = sub(a, b),
+					L = len(v) || 1;
+				let e = 0;
+				for (let d = 0.1; d <= 0.6 + 1e-9; d += 0.1) {
+					const q = add(a, mul(v, d / L));
+					if (!inside(q, A) || edgeDist(q) < M) break;
+					e = d;
+				}
+				if (e > 0) {
+					const q = add(a, mul(v, e / L));
+					if (end) out.push(q);
+					else out.unshift(q);
+				}
+			}
+			return out;
 		};
 		{
 			syncPose();
@@ -3507,59 +3551,26 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			syncPose();
 		}
 		};
-		// part by part: a corridor, the one opposite it next, then the lanes between them
-		const leftG = cp.groups.filter((g) => g.zones.length && g.passes.length);
-		const partsLeft = new Set<number>([...cp.laneRun, ...cp.stubRun, ...leftG.flatMap((g) => g.runs)]);
-		const nearZone = (g: (typeof cp.groups)[number]) => {
-			let bz = 0,
-				bd = Infinity;
-			g.zones.forEach((z, j) => {
-				const d = len(sub(z, pose.p));
-				if (d < bd) {
-					bd = d;
-					bz = j;
-				}
-			});
-			return { bz, bd };
-		};
-		while (partsLeft.size) {
-			syncPose();
-			// the part with the nearest corridor still to make (or, with all made, the nearest lane)
-			let ri = -1,
-				bd = Infinity;
-			for (const r of partsLeft) {
-				let d = Infinity;
-				for (const g of leftG) if (g.runs.includes(r)) d = Math.min(d, nearZone(g).bd);
-				if (d === Infinity) for (const x of todo) if (x.run === r) d = Math.min(d, len(sub(x.pts[0], pose.p)), len(sub(x.pts[x.pts.length - 1], pose.p)));
-				if (d < bd) {
-					bd = d;
-					ri = r;
-				}
-			}
-			if (ri < 0) ri = partsLeft.values().next().value!;
-			partsLeft.delete(ri);
-			// its corridors, nearest first
-			for (;;) {
+		// every corridor first, one at a time and finished, nearest next from its nearer zone
+		{
+			const leftG = cp.groups.filter((g) => g.zones.length && g.passes.length);
+			while (leftG.length) {
 				syncPose();
-				const mine = leftG.filter((g) => g.runs.includes(ri));
-				if (!mine.length) break;
-				const g = mine.reduce((x, y) => (nearZone(y).bd < nearZone(x).bd ? y : x));
-				leftG.splice(leftG.indexOf(g), 1);
-				corridor(g, nearZone(g).bz);
+				let bi = 0,
+					bz = 0,
+					bd = Infinity;
+				leftG.forEach((g, i) =>
+					g.zones.forEach((z, j) => {
+						const d = len(sub(z, pose.p));
+						if (d < bd) {
+							bd = d;
+							bi = i;
+							bz = j;
+						}
+					})
+				);
+				corridor(leftG.splice(bi, 1)[0], bz);
 			}
-			// bits of corridor left behind where a pass started partway along
-			for (const x of leftover.splice(0)) {
-				const r = reach(x.pts, Rz, false, 0.08) ?? reach(x.pts.slice().reverse(), Rz, false, 0.08) ?? reach(x.pts, Rz) ?? reach(x.pts.slice().reverse(), Rz);
-				if (!r || !freshRange(r.pts)) continue;
-				apply(r.steps);
-				syncPose();
-				green(r.pts, x.label);
-			}
-			// then its lanes
-			const mineL = todo.filter((x) => x.run === ri);
-			for (const x of mineL) todo.splice(todo.indexOf(x), 1);
-			runLoop(mineL, false);
-			todo.push(...mineL);
 		}
 		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);
 		for (;;) {
