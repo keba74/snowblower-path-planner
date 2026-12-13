@@ -2513,6 +2513,35 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					return twoStep && nd.label === STUB && d > 0.3 ? d + 1 : d;
 				};
 				pick = ok.filter((nd) => dOf.get(nd)! >= top - spread).reduce((x, y) => (cost(y) < cost(x) ? y : x));
+				// Snow on the way: if getting to that pass is a long drive and a lane starting right here
+				// heads toward it and ends where it can legally spin, plow that lane on the way instead of
+				// driving over cleared ground.
+				if (near(pick) > 3) {
+					const ends = (nd: PNode): [Pt, Pt] => [nd.parent ? pointAt(nd.parent.pts, nd.attachD).p : nd.pts[0], nd.kind === 'lane' && nd.pts.length === 2 ? nd.pts[1] : nd.pts[nd.pts.length - 1]];
+					const [ta, tb] = ends(pick),
+						T = len(sub(ta, pose.p)) < len(sub(tb, pose.p)) ? ta : tb,
+						dT = len(sub(T, pose.p));
+					let way: PNode | null = null,
+						wayD = Infinity;
+					for (const nd of ok) {
+						if (nd === pick || nd.kind !== 'lane' || nd.pts.length !== 2 || near(nd) > 1.5) continue;
+						const [a, b] = ends(nd),
+							far = len(sub(a, pose.p)) > len(sub(b, pose.p)) ? a : b,
+							dF = len(sub(far, T));
+						// a spin spot at the far end, or just short of it on the lane
+						const u = mul(sub(far, a === far ? b : a), 1 / Math.max(1e-9, len(sub(a, b))));
+						let spinEnd = false;
+						for (let e = 0; e <= 2 && !spinEnd; e += 0.2) spinEnd = spinIn(sub(far, mul(u, e)));
+						// and it really heads that way, not off to the side
+						const toT = sub(T, pose.p),
+							along = (u[0] * toT[0] + u[1] * toT[1]) / Math.max(1e-9, dT);
+						if (spinEnd && along > 0.85 && dF < dT - 2 && dF < wayD) {
+							way = nd;
+							wayD = dF;
+						}
+					}
+					if (way) pick = way;
+				}
 			}
 			left0.splice(left0.indexOf(pick), 1);
 			const n0 = raw.length;
