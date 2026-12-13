@@ -1959,7 +1959,35 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					break;
 				}
 			}
-			if (behind) {
+			// or a quarter turn toward cleared ground beside the track, where the body stays off the snow
+			// as it turns, then on into room for a full spin: no need to back all the way out
+			let aside: { q: Pt; Z: Pt; h2: number; c: number; st: Step | null } | null = null;
+			const best = behind ? behind.d : ahead ? ahead.d : Infinity;
+			for (let dd = BACK; dd <= Math.min(L, BACK + best); dd += 0.1) {
+				const q = pointAt(track, dd).p;
+				if (!own && !clearRun(p, q)) break;
+				for (const sg of [1, -1]) {
+					const h2 = h + (sg * Math.PI) / 2;
+					if (!spinWay(Ef, q, h, h2, BACK, P.machineLen - BACK, hw)) continue;
+					for (let e = 0.1; e <= 3; e += 0.1) {
+						const Z = add(q, mul(dir(h2), e));
+						if (!clearRun(q, Z)) break;
+						if (spinIn(Z)) {
+							const c = dd - BACK + QUARTER + e;
+							if (!aside || c < aside.c) aside = { q, Z, h2, c, st: dd > BACK + 0.05 ? { kind: 'reverse', pts: slice(track, 0, dd), label: own ? 'Back up a little along the pass just plowed' : 'Back up a little on cleared ground' } : null };
+							break;
+						}
+					}
+				}
+				if (aside) break;
+			}
+			if (aside && aside.c < best) {
+				if (aside.st) out.push(aside.st);
+				else out.push({ kind: 'reverse', pts: [p, aside.q], label: 'Line up to turn' });
+				out.push(mkPivot(aside.q, aside.h2, 'Quarter turn toward cleared ground'));
+				out.push({ kind: 'transit', pts: [aside.q, aside.Z], label: 'Drive into room to spin' });
+				X = aside.Z;
+			} else if (behind) {
 				X = behind.q;
 				out.push(behind.st);
 			} else if (ahead) {
@@ -3002,7 +3030,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// the way round that keeps the body off snow, if the shorter way doesn't
 		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, hw, idx);
 		if (way) st.way = way;
-		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx);
+		// safe when the whole circle is cleared, or the body's sweep that way is
+		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx) || !!way;
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
