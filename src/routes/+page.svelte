@@ -885,7 +885,7 @@
 			</button>
 		</div>
 		{#if p.mode === 'corners'}
-			<p class="hint">Green is plowed first, forward only, to make room: the outer lanes of each part (they link its corridors and clear the corner spin zones) and three passes along each spin corridor. All the green comes first; a lane it has to plow early to get to a spin zone counts as green too. Red are the lanes then plowed between the corridors. Where a corridor can't be reached, the lanes run on through it to the edge and back out. Green shows with the spin zones checkbox, red with the plow lines.</p>
+			<p class="hint">Green comes first, one corridor at a time: one drive out to a corner, back-and-forth curves there to carve the spin zone, then the corridor across to its partner zone (carved the same way where it ends), three passes wide. Then the same at the other end. Red are the lanes, end to end, spinning in the cleared corridors. Where a zone won't fit (a pointed corner) or can't be reached, the lanes there run on to the edge and back out.</p>
 			<label class="check"><input type="checkbox" bind:checked={showAreas} onchange={showZoneAreas} /> Show the spin zones and corridors (shaded green), also in Play</label>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}

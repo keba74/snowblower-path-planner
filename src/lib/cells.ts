@@ -241,6 +241,8 @@ export interface CorridorPlan {
 	lanes: Pt[][];
 	/** the same lanes, full length (for when a corridor can't be reached) */
 	full: Pt[][];
+	/** each corridor: its spin zones (one at each end, or one when short) and its three passes */
+	groups: { zones: Pt[]; passes: Pt[][] }[];
 }
 
 const rectOf = (a: Pt, b: Pt, half: number): Pt[] => {
@@ -263,7 +265,7 @@ const unionAll = (polys: Pt[][], clip: Pt[][]) => fromD(intersectD(unionD(toD(po
  * line are joined. Each corridor is carved forward only from a spin zone at each of its ends, `rz`
  * in from them.
  */
-export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, rz: number, jump = 1.5, bend = 2.5, minLanes = 4): CorridorPlan {
+export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, rz: number, jump = 1.5, bend = 2.5, minLanes = 4, links = true): CorridorPlan {
 	const build = (th: number) => {
 		const u: Pt = [Math.cos(th), Math.sin(th)];
 		const proj = (p: Pt) => p[0] * u[0] + p[1] * u[1];
@@ -410,6 +412,7 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	const corridors = groups.map((g) => ({ rings: unionAll(g.polys, rings), th }));
 	// a spin zone near each end of a corridor, on its middle line, as far out as a full spin fits
 	const zones: Pt[] = [];
+	const gz: Pt[][] = [];
 	for (const g of groups) {
 		const es = g.ends.slice().sort((a, b) => along(a) - along(b));
 		const first = es[0],
@@ -421,23 +424,33 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 			const tgt = along(p) + sg * want;
 			return es.reduce((x, y) => (Math.abs(along(y) - tgt) < Math.abs(along(x) - tgt) ? y : x));
 		};
-		if (span <= 2 * rz + 0.2) zones.push(es[Math.floor(es.length / 2)]);
-		else zones.push(inward(first, 1), inward(last, -1));
+		if (span <= 2 * rz + 0.2) {
+			zones.push(es[Math.floor(es.length / 2)]);
+			gz.push([es[Math.floor(es.length / 2)]]);
+		} else {
+			zones.push(inward(first, 1), inward(last, -1));
+			gz.push([inward(first, 1), inward(last, -1)]);
+		}
 	}
 	const setup: Pt[][] = [],
 		setupKind: CorridorPlan['setupKind'] = [],
 		lanes: Pt[][] = [],
 		full: Pt[][] = [];
 	// three passes along each corridor, from zone to zone
-	for (const g of groups) {
+	const out: CorridorPlan['groups'] = [];
+	for (const [gi, g] of groups.entries()) {
 		const ix = g.ends.map((_, i) => i).sort((a, b) => along(g.ends[a]) - along(g.ends[b]));
-		for (const k of [-1, 0, 1]) {
+		const passes: Pt[][] = [];
+		// the middle one first: it runs from zone to zone
+		for (const k of [0, -1, 1]) {
 			const pl = ix.map((i): Pt => [g.ends[i][0] + u[0] * g.ins[i] * k * (g.ws[i] / 3), g.ends[i][1] + u[1] * g.ins[i] * k * (g.ws[i] / 3)]);
 			if (pl.length >= 2) {
 				setup.push(pl);
 				setupKind.push('corridor');
+				passes.push(pl);
 			}
 		}
+		out.push({ zones: gz[gi], passes });
 	}
 	// the outer lane of each part links its two corridors; the rest are plowed between them
 	// the three outer lanes on each side of a part, plowed full length, link its corridors and
@@ -448,7 +461,7 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 		const nL = vs.length,
 			k = Math.max(1, Math.ceil((rz + hw) / s));
 		r.segs.forEach((g, i) => {
-			if (rank[i] < k || rank[i] >= nL - k) {
+			if (links && (rank[i] < k || rank[i] >= nL - k)) {
 				setup.push([g.a, g.b]);
 				setupKind.push('link');
 				return;
@@ -462,5 +475,5 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 			}
 		});
 	}
-	return { th, parts, corridors, zones, setup, setupKind, lanes, full };
+	return { th, parts, corridors, zones, setup, setupKind, lanes, full, groups: out };
 }
