@@ -11,6 +11,7 @@
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
+import { splitParts, laneSegs, growPart } from './cells';
 export type Pt = [number, number];
 export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal';
 
@@ -611,7 +612,17 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 }
 
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
-	if ((opts.mode === 'lanes' || opts.mode === 'zones' || opts.mode === 'twostep' || opts.mode === 'ideal') && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+		// the ideal reference keeps whichever is cheapest: split into parts, or one direction either way
+		const P0: PlanOptions = { ...DEFAULTS, ...opts };
+		const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
+		const rs = [planOne(area, entry, opts, dock), planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((r): r is PlanResult => !('error' in r));
+		if (!rs.length) return planOne(area, entry, opts, dock);
+		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
+		const covMax = Math.max(...rs.map((r) => r.stats.coverage));
+		return rs.filter((r) => r.stats.coverage >= covMax - 0.01).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+	}
+	if ((opts.mode === 'lanes' || opts.mode === 'zones' || opts.mode === 'twostep') && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// try the direction with the fewest lanes and the one across it; keep the one that clears
 		// more, or when they clear about the same, the one with less driving
 		const P0: PlanOptions = { ...DEFAULTS, ...opts };
@@ -2490,53 +2501,29 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// measured against. Lanes run across the area one line apart, far from a throw line first, each
 	// taken from whichever end is nearer; between lanes it spins, drives over and spins again.
 	function idealRun(redo?: Pt[][]) {
-		const th = P.laneDir ?? laneAngle(A, s),
-			u = dir(th),
-			n = left(u);
-		const dot = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
-		const allPts = [...A.outer, ...A.holes.flat()];
-		const vs = allPts.map((q) => dot(q, n)),
-			us = allPts.map((q) => dot(q, u));
-		const v0 = Math.min(...vs) + M + hw,
-			v1 = Math.max(...vs) - M - hw,
-			u0 = Math.min(...us) - 0.5,
-			u1 = Math.max(...us) + 0.5;
-		const lines: number[] = [];
-		for (let v = v0; v <= v1 + 1e-6; v += s) lines.push(v);
-		if (lines.length && v1 - lines[lines.length - 1] > 0.15) lines.push(v1);
-		if (!lines.length) lines.push((v0 + v1) / 2);
-
-		type Seg = { a: Pt; b: Pt; d: number };
+		type Seg = { a: Pt; b: Pt; d: number; part: number };
 		const segs: Seg[] = [];
-		const at = (uu: number, v: number): Pt => add(mul(u, uu), mul(n, v));
-		for (const v of redo ? [] : lines) {
-			let st: number | null = null;
-			const close = (e: number) => {
-				if (st !== null && e - st >= 0.3) {
-					const a = at(st, v),
-						b = at(e, v);
-					let sum = 0,
-						cnt = 0;
-					for (let x = st; x <= e; x += 0.5) {
-						const dv = Dat(at(x, v));
-						if (isFinite(dv)) {
-							sum += dv;
-							cnt++;
-						}
-					}
-					segs.push({ a, b, d: cnt ? sum / cnt : 0 });
+		const avgD = (a: Pt, b: Pt) => {
+			const L = len(sub(b, a));
+			let sum = 0,
+				cnt = 0;
+			for (let x = 0; x <= L; x += 0.5) {
+				const dv = Dat(add(a, mul(sub(b, a), x / Math.max(1e-9, L))));
+				if (isFinite(dv)) {
+					sum += dv;
+					cnt++;
 				}
-				st = null;
-			};
-			let last = u0;
-			for (let x = u0; x <= u1; x += 0.05) {
-				const q = at(x, v);
-				const ok = inside(q, A) && edgeDist(q) >= M - 1e-6;
-				if (ok && st === null) st = x;
-				if (!ok) close(last);
-				last = x;
 			}
-			close(last);
+			return cnt ? sum / cnt : 0;
+		};
+		if (!redo) {
+			// like Yarbo's Parallel pattern: split into parts, each back and forth in its own direction
+			const Q = inset(rings0, M);
+			const parts = P.laneDir !== undefined ? [{ rings: Q, th: P.laneDir }] : splitParts(Q, s, hw, 2 * QUARTER + s);
+			parts.forEach((pt, pi) => {
+				const R = parts.length > 1 ? growPart(pt.rings, 0.15, Q) : pt.rings;
+				for (const line of laneSegs(R, pt.th, s, hw)) for (const [a, b] of line) segs.push({ a, b, d: avgD(a, b), part: pi });
+			});
 		}
 		if (redo)
 			for (const pts of redo) {
@@ -2551,7 +2538,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						cnt++;
 					}
 				}
-				segs.push({ a, b, d: cnt ? sum / cnt : 0 });
+				segs.push({ a, b, d: cnt ? sum / cnt : 0, part: 0 });
 			}
 		// straight line kept inside the area
 		const lineIn = (a: Pt, b: Pt) => {
@@ -2639,10 +2626,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		};
 		const quarter = (a: number, b: number) => Math.round(Math.abs(wrap(b - a)) / (Math.PI / 2) - 1e-6);
 		const left0 = segs.slice();
-		let k = 0;
+		let k = 0,
+			curPart = -1;
 		while (left0.length) {
-			const top = Math.max(...left0.map((x) => x.d));
-			const cand = left0.filter((x) => x.d >= top - 2.5);
+			// finish the part it is in before starting another
+			const pool = left0.some((x) => x.part === curPart) ? left0.filter((x) => x.part === curPart) : left0;
+			const top = Math.max(...pool.map((x) => x.d));
+			const cand = pool.filter((x) => x.d >= top - 2.5);
 			let best: { sg: Seg; rev: boolean; c: number } | null = null;
 			for (const sg of cand)
 				for (const rev of [false, true]) {
@@ -2660,6 +2650,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			const { sg, rev } = best!;
 			left0.splice(left0.indexOf(sg), 1);
+			curPart = sg.part;
 			const a = rev ? sg.b : sg.a,
 				b = rev ? sg.a : sg.b;
 			driveTo(a);
