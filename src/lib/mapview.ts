@@ -277,9 +277,12 @@ export class MapView {
 				}
 			});
 			for (const c of cp.corridors)
-				for (const r of c.rings) L.polygon(ll(r), { color: '#ff3b4e', weight: 1, fillColor: '#ff3b4e', fillOpacity: 0.55 }).bindTooltip('Spin corridor: cleared first, forward only, from the spin zones at its ends').addTo(this.gZone);
+				for (const r of c.rings) L.polygon(ll(r), { color: '#3ddc97', weight: 1, opacity: 0.5, fillColor: '#3ddc97', fillOpacity: 0.12 }).bindTooltip('Spin corridor: cleared first, forward only, from the spin zones at its ends').addTo(this.gZone);
 			for (const z of cp.zones)
-				L.circle(F.toLL(z), { radius: spinR, color: '#ffd166', weight: 2, fillOpacity: 0.1 }).bindTooltip('Corner spin zone: carved first, then the corridor grows from it').addTo(this.gZone);
+				L.circle(F.toLL(z), { radius: spinR, color: '#3ddc97', weight: 2, fillColor: '#3ddc97', fillOpacity: 0.45 }).bindTooltip('Corner spin zone: carved first, then the corridor grows from it').addTo(this.gZone);
+			// what it plows first to make room (green), then the lanes between the corridors (red)
+			for (const pl of cp.setup) L.polyline(ll(pl), { color: '#3ddc97', weight: 3, opacity: 0.95 }).bindTooltip('Making room first: forward only').addTo(this.gZone);
+			for (const pl of cp.lanes) L.polyline(ll(pl), { color: '#ff3b4e', weight: 3, opacity: 0.9 }).bindTooltip('Lane between the spin corridors').addTo(this.gPath);
 		}
 	}
 

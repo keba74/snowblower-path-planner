@@ -864,11 +864,11 @@
 				<b>Ideal (reference)</b><span>Plain back-and-forth lanes like Yarbo's own planner, spinning 90° and backing up a little anywhere, as if it never got stuck. The other patterns are measured against it. Spins on snow are orange.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'corners'} class:on={p.mode === 'corners'} onclick={() => setParam('mode', 'corners')}>
-				<b>Fewest spin zones (preview)</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Shows only the parts, corridors (red) and spin zones (yellow) for now, no paths.</span>
+				<b>Fewest spin zones (preview)</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Green: making room first. Red: the lanes between the corridors.</span>
 			</button>
 		</div>
 		{#if p.mode === 'corners'}
-			<p class="hint">Preview only: no paths yet. Dashed outlines are the parts, the arrow is the lane direction, red bands are the spin corridors and yellow circles are the corner spin zones they start from.</p>
+			<p class="hint">Preview: green is what it plows first to make room, forward only: the spin zones (filled circles) carved at the corners, three passes along each spin corridor (light green band), and the outer lane of each part linking its corridors. Red are the lanes then plowed between the corridors. Dashed outlines are the parts; the arrow is the lane direction.</p>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
 		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
