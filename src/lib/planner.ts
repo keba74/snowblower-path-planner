@@ -3410,8 +3410,10 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// ----- then the lanes between the corridors -----
 		let stuck = 0,
 			fellBack = false;
+		// a hard stop, so an odd shape can never keep it going round for ever
+		let guard = 30 * (todo.length + cp.full.length) + 500;
 		for (;;) {
-		while (todo.length) {
+		while (todo.length && guard-- > 0) {
 			syncPose();
 			// what has snow left on it, either way round
 			const opts = (x: Sg) => [x.pts, x.pts.slice().reverse()].filter((q) => freshRange(q)).map((q) => ({ x, pts: q }));
@@ -3456,7 +3458,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				break;
 			}
 			todo.splice(todo.indexOf(pick.x), 1);
-			if (pick.plan.rest) todo.push({ ...pick.x, pts: pick.plan.rest });
+			// the stretch left behind comes back later, but only when this one does plow something
+			const fresh = !!freshRange(pick.plan.pts);
+			if (pick.plan.rest && fresh) todo.push({ ...pick.x, pts: pick.plan.rest });
 			apply(pick.plan.steps);
 			for (const st of pick.plan.steps) if (st.kind === 'pivot') spots.push(st.at!);
 			// anywhere along what it plows may become room to spin once the neighbours are done
@@ -3468,7 +3472,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			lastPlow = plowed ? slice(pick.plan.pts, 0, plowed.d1) : null;
 			syncPose();
 		}
-		if (!todo.length || fellBack) break;
+		if (!todo.length || fellBack || guard <= 0) break;
 		// a corridor it can't get to: run the lanes on through where it would have been, out to the
 		// edge, and back out of them along their own track
 		fellBack = true;

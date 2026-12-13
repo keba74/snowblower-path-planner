@@ -741,6 +741,8 @@
 			}, 8000);
 			const fresh = !hadLast();
 			S = loadLast();
+			// ?safe: open on Straight lanes, in case the saved pattern won't plan on this device
+			if (new URLSearchParams(location.search).has('safe')) S.params = { ...S.params, mode: 'lanes' };
 			sites = listSites();
 			changed();
 			if (S.areas.length) mv.fit($state.snapshot(S) as SiteState);
