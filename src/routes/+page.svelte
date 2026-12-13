@@ -56,6 +56,7 @@
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
+		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners'], note: 'Used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
@@ -215,7 +216,8 @@
 			spinFallback: p.spinFallback,
 			allow90: p.allow90 ?? false,
 			edgeLaps: p.edgeLaps ?? 0,
-			zoneAccess: p.zoneAccess ?? 'lane'
+			zoneAccess: p.zoneAccess ?? 'lane',
+			zoneRadius: (p.zoneRadius ?? 10) * FT
 		};
 	}
 	function clearPlan() {

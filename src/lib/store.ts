@@ -14,6 +14,7 @@ export interface Params {
 	edgeLaps: number;
 	zoneAccess: 'lane' | 'own';
 	allow90: boolean;
+	zoneRadius?: number; // ft, Fewest spin zones: tightest curve while carving zones and corridors
 }
 
 export interface AreaState {
@@ -55,7 +56,7 @@ export interface SavedSite {
 	data: SiteState;
 }
 
-export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0, zoneAccess: 'lane', allow90: false };
+export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0, zoneAccess: 'lane', allow90: false, zoneRadius: 10 };
 
 // Keys kept from the first versions so earlier saves still load.
 const KEY = 'yarbo-path-sites-v1';

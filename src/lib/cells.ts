@@ -351,26 +351,45 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	// a corridor across each end: each lane's first and last wc
 	type Band = { polys: Pt[][]; ends: Pt[]; ins: number[]; ws: number[]; lo: number; hi: number; runs: Set<number> };
 	const bands: Band[] = [];
+	const nn0: Pt = [-u[1], u[0]];
+	const along0 = (g: { a: Pt; b: Pt }) => ((g.a[0] + g.b[0]) / 2) * nn0[0] + ((g.a[1] + g.b[1]) / 2) * nn0[1];
+	// an end with no corridor: the lanes there run on to the edge and back out
+	const open = new Set<string>();
 	for (const [ri, r] of runs.entries())
 		for (const end of [0, 1]) {
-			const polys: Pt[][] = [],
-				ends: Pt[] = [],
-				ins: number[] = [],
-				ws: number[] = [];
-			for (const g of r.segs) {
-				const L = g.ub - g.ua,
-					w = Math.min(wc, L / 2);
-				const p = end ? g.b : g.a,
-					q: Pt = end ? [g.b[0] - u[0] * w, g.b[1] - u[1] * w] : [g.a[0] + u[0] * w, g.a[1] + u[1] * w];
-				polys.push(rectOf(p, q, half));
-				ends.push(end ? [g.b[0] - u[0] * (w / 2), g.b[1] - u[1] * (w / 2)] : [g.a[0] + u[0] * (w / 2), g.a[1] + u[1] * (w / 2)]);
-				ins.push(end ? -1 : 1);
-				ws.push(w);
+			// lanes side by side whose ends line up; where the ends jump (a step in the edge, or a
+			// sliver joined on), the corridor stops
+			const order = r.segs.map((g, i) => i).sort((a, b) => along0(r.segs[a]) - along0(r.segs[b]));
+			const at = (i: number) => (end ? r.segs[i].ub : r.segs[i].ua);
+			const chunks: number[][] = [];
+			for (const i of order) {
+				const c = chunks[chunks.length - 1];
+				if (c && Math.abs(at(i) - at(c[c.length - 1])) <= jump) c.push(i);
+				else chunks.push([i]);
 			}
-			const proj = (p: Pt) => p[0] * u[0] + p[1] * u[1];
-			const us = r.segs.map((g) => (end ? g.ub : g.ua));
-			bands.push({ polys, ends, ins, ws, lo: Math.min(...us), hi: Math.max(...us), runs: new Set([ri]) });
-			void proj;
+			for (const c of chunks) {
+				if (c.length <= minLanes) {
+					for (const i of c) open.add(`${ri}:${i}:${end}`);
+					continue;
+				}
+				const polys: Pt[][] = [],
+					ends: Pt[] = [],
+					ins: number[] = [],
+					ws: number[] = [];
+				for (const i of c) {
+					const g = r.segs[i];
+					const L = g.ub - g.ua,
+						w = Math.min(wc, L / 2);
+					const p = end ? g.b : g.a,
+						q: Pt = end ? [g.b[0] - u[0] * w, g.b[1] - u[1] * w] : [g.a[0] + u[0] * w, g.a[1] + u[1] * w];
+					polys.push(rectOf(p, q, half));
+					ends.push(end ? [g.b[0] - u[0] * (w / 2), g.b[1] - u[1] * (w / 2)] : [g.a[0] + u[0] * (w / 2), g.a[1] + u[1] * (w / 2)]);
+					ins.push(end ? -1 : 1);
+					ws.push(w);
+				}
+				const us = c.map(at);
+				bands.push({ polys, ends, ins, ws, lo: Math.min(...us), hi: Math.max(...us), runs: new Set([ri]) });
+			}
 		}
 	// join bands that touch and sit on about the same line
 	const n: Pt = [-u[1], u[0]];
@@ -423,7 +442,7 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	// the outer lane of each part links its two corridors; the rest are plowed between them
 	// the three outer lanes on each side of a part, plowed full length, link its corridors and
 	// clear the corner spin zones where they meet them
-	for (const r of runs) {
+	for (const [ri, r] of runs.entries()) {
 		const vs = r.segs.map((g) => along([(g.a[0] + g.b[0]) / 2, (g.a[1] + g.b[1]) / 2]));
 		const rank = vs.map((v) => vs.filter((w) => w < v).length);
 		const nL = vs.length,
@@ -434,9 +453,11 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 				setupKind.push('link');
 				return;
 			}
-			const w = Math.min(wc, (g.ub - g.ua) / 2);
-			if (g.ub - g.ua - 2 * w > 0.3) {
-				lanes.push([[g.a[0] + u[0] * w, g.a[1] + u[1] * w], [g.b[0] - u[0] * w, g.b[1] - u[1] * w]]);
+			const w = Math.min(wc, (g.ub - g.ua) / 2),
+				wa = open.has(`${ri}:${i}:0`) ? 0 : w,
+				wb = open.has(`${ri}:${i}:1`) ? 0 : w;
+			if (g.ub - g.ua - wa - wb > 0.3) {
+				lanes.push([[g.a[0] + u[0] * wa, g.a[1] + u[1] * wa], [g.b[0] - u[0] * wb, g.b[1] - u[1] * wb]]);
 				full.push([g.a, g.b]);
 			}
 		});

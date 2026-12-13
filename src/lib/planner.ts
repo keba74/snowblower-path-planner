@@ -51,6 +51,8 @@ export interface PlanOptions {
 	zoneAccess?: 'lane' | 'own';
 	/** Laps round the edges at the end, inside to outside, the last one along the edge (0 to 3). */
 	edgeLaps?: number;
+	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
+	zoneRadius?: number;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -3103,6 +3105,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// ----- fewest spin zones: make room first (green), then the lanes between the corridors (red) -----
 	function cornersRun() {
 		const cp = corridorPlan(inset(rings0, M), s, hw, 2 * hw + 2 * s, halfFoot);
+		// carving the zones and corridors may use tighter curves than the lanes
+		const Rz = Math.min(R, P.zoneRadius ?? R);
 		type Sg = { pts: Pt[]; label: string; stage: number; tint: 'green' | 'red' };
 		const names = { zone: 'Carve spin zone', corridor: 'Spin corridor pass', link: 'Outer lane: joins the corridors and clears a corner spin zone' };
 		const todo: Sg[] = [
@@ -3143,7 +3147,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			return liveSpots;
 		};
-		const reach = (pts: Pt[]) => {
+		const reach = (pts: Pt[], R: number) => {
 			const T = pts[0],
 				hT = angOf(sub(pts[1], pts[0])),
 				u0 = dir(hT),
@@ -3151,7 +3155,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			let best: { steps: Step[]; pts: Pt[]; cost: number; rest?: Pt[] } | null = null;
 			const nv = navPlan(T, hT, 25);
 			if (nv) best = { steps: nv.steps, pts, cost: nv.cost };
-			const Lg = pts.length === 2 ? len(sub(pts[1], T)) : 0;
+			// along the first straight stretch (a corridor's line may bend further on)
+			const Ltot = polyLen(pts);
+			let Lg = 0;
+			for (let i = 1; i < pts.length; i++) {
+				if (Math.abs(wrap(angOf(sub(pts[i], pts[i - 1])) - hT)) > 0.15) break;
+				Lg += len(sub(pts[i], pts[i - 1]));
+			}
 			const cands = live()
 				.map((X) => {
 					const w = sub(X, T);
@@ -3171,11 +3181,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (!ny || (best && ny.cost + extra >= best.cost)) continue;
 				const moved = pts.map((q) => add(q, mul(nn, c.o)));
 				if (c.d <= 0) best = { steps: ny.steps, pts: [c.X, ...moved], cost: ny.cost + extra };
-				else best = { steps: ny.steps, pts: [c.X, moved[1]], cost: ny.cost, rest: [c.X, moved[0]] };
+				else best = { steps: ny.steps, pts: [c.X, ...slice(moved, c.d, Ltot).slice(1)], cost: ny.cost, rest: [c.X, moved[0]] };
 			}
 			// or spin on a spot beside the line and plow a gentle S-curve over onto it, then on along it.
 			// The stretch of line before the curve meets it is left for later, the other way.
-			if (!best || best.cost > 4) {
+			if ((!best || best.cost > 4) && pts.length === 2) {
 				const side = live()
 					.map((X) => {
 						const w = sub(X, T);
@@ -3285,7 +3295,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				for (const chunk of [all.slice(0, 8), all.slice(8)]) {
 					for (const c of chunk) {
 						if (pick && c.lb >= pick.plan.cost) continue;
-						const r = reach(c.pts);
+						const r = reach(c.pts, c.x.stage === 0 ? Rz : R);
 						if (r && (!pick || r.cost < pick.plan.cost)) pick = { x: c.x, plan: r };
 					}
 					if (pick) break;
