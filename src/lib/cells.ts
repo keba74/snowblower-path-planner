@@ -243,8 +243,12 @@ export interface CorridorPlan {
 	full: Pt[][];
 	/** the tips of lanes beyond a corridor, each from the corridor out to the edge */
 	stubs: Pt[][];
-	/** each corridor: its spin zones (one at each end, or one when short) and its three passes */
-	groups: { zones: Pt[]; passes: Pt[][] }[];
+	/** each corridor: its spin zones (one at each end, or one when short), its three passes, and the
+	 * parts whose lanes end on it */
+	groups: { zones: Pt[]; passes: Pt[][]; runs: number[] }[];
+	/** which part each lane (and each stub) belongs to */
+	laneRun: number[];
+	stubRun: number[];
 }
 
 const rectOf = (a: Pt, b: Pt, half: number): Pt[] => {
@@ -361,7 +365,8 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	const open = new Set<string>();
 	/** where the corridor's outer edge meets each lane (run:lane:end), and the tips beyond it */
 	const cpos = new Map<string, number>();
-	const stubs: Pt[][] = [];
+	const stubs: Pt[][] = [],
+		stubRun: number[] = [];
 	for (const [ri, r] of runs.entries())
 		for (const end of [0, 1]) {
 			// lanes side by side whose ends line up; where the ends jump (a step in the edge, or a
@@ -413,7 +418,10 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 					ins.push(end ? -1 : 1);
 					ws.push(w);
 					// the tip beyond the corridor, plowed out from it
-					if (Math.abs((end ? g.ub : g.ua) - cu) > 0.3) stubs.push(end ? [p, g.b] : [p, g.a]);
+					if (Math.abs((end ? g.ub : g.ua) - cu) > 0.3) {
+						stubs.push(end ? [p, g.b] : [p, g.a]);
+						stubRun.push(ri);
+					}
 				}
 				const us = c.map(at);
 				bands.push({ polys, ends, ins, ws, lo: Math.min(...us), hi: Math.max(...us), runs: new Set([ri]) });
@@ -461,7 +469,8 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	const setup: Pt[][] = [],
 		setupKind: CorridorPlan['setupKind'] = [],
 		lanes: Pt[][] = [],
-		full: Pt[][] = [];
+		full: Pt[][] = [],
+		laneRun: number[] = [];
 	// three passes along each corridor, from zone to zone
 	const out: CorridorPlan['groups'] = [];
 	for (const [gi, g] of groups.entries()) {
@@ -476,7 +485,7 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 				passes.push(pl);
 			}
 		}
-		out.push({ zones: gz[gi], passes });
+		out.push({ zones: gz[gi], passes, runs: [...g.runs] });
 	}
 	// the outer lane of each part links its two corridors; the rest are plowed between them
 	// the three outer lanes on each side of a part, plowed full length, link its corridors and
@@ -500,8 +509,9 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 			if (u1 - u0 > 0.3) {
 				lanes.push([[g.a[0] + u[0] * (u0 - g.ua), g.a[1] + u[1] * (u0 - g.ua)], [g.a[0] + u[0] * (u1 - g.ua), g.a[1] + u[1] * (u1 - g.ua)]]);
 				full.push([g.a, g.b]);
+				laneRun.push(ri);
 			}
 		});
 	}
-	return { th, parts, corridors, zones, setup, setupKind, lanes, full, groups: out, stubs };
+	return { th, parts, corridors, zones, setup, setupKind, lanes, full, groups: out, stubs, laneRun, stubRun };
 }

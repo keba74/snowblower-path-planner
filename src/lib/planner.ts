@@ -2180,7 +2180,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			} else track = [p, add(p, mul(dir(h), -15))];
 			const L = polyLen(track);
 			const tail = own ? pointAt(track, ownL).p : p;
+			const ds: number[] = [];
 			for (let d = 0.1; d <= Math.min(L, ahead ? ahead.d : Infinity); d += 0.1) {
+				// the start of its own pass too, exactly: it may be the one spot with room
+				if (ownL > 0 && d > ownL && ds[ds.length - 1] < ownL) ds.push(ownL);
+				ds.push(d);
+			}
+			for (const d of ds) {
 				const q = pointAt(track, d).p;
 				if (d > ownL && !clearRun(tail, q)) break;
 				if (spinIn(q)) {
@@ -2284,7 +2290,16 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			}
 		if (!Y) return null;
-		const wp = route(X, Y);
+		let wp = route(X, Y);
+		// the nearest room to spin may lead nowhere (a pocket of a corridor): back out all the way
+		// along the pass just plowed instead, to where it started from
+		if (!wp && lastPlow && len(sub(lastPlow[lastPlow.length - 1], p)) < 0.05 && len(sub(lastPlow[0], X)) > 0.05 && spinIn(lastPlow[0])) {
+			wp = route(lastPlow[0], Y);
+			if (wp) {
+				out.length = 0;
+				out.push({ kind: 'reverse', pts: lastPlow.slice().reverse(), label: 'Back up along the pass just plowed' });
+			}
+		}
 		if (!wp) return null;
 		for (let i = 1; i < wp.length; i++) {
 			if (len(sub(wp[i], wp[i - 1])) < 0.02) continue;
@@ -3124,11 +3139,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const cp = corridorPlan(inset(rings0, M), s, hw, 2 * hw + 2 * s, halfFoot, 1.5, 2.5, 4, false);
 		// carving the zones and corridors may use tighter curves than the lanes
 		const Rz = Math.min(R, P.zoneRadius ?? R);
-		type Sg = { pts: Pt[]; label: string; stage: number; tint: 'green' | 'red' };
-		// the lanes, plowed once the spin zones and corridors are made
+		type Sg = { pts: Pt[]; label: string; stage: number; tint: 'green' | 'red'; run?: number };
+		// the lanes, plowed part by part once that part's corridors are made
 		const todo: Sg[] = [
-			...cp.lanes.map((pts, i) => ({ pts, label: `Lane ${i + 1}`, stage: 1, tint: 'red' as const })),
-			...cp.stubs.map((pts) => ({ pts, label: 'Out past the corridor to the edge', stage: 1, tint: 'red' as const }))
+			...cp.lanes.map((pts, i) => ({ pts, label: `Lane ${i + 1}`, stage: 1, tint: 'red' as const, run: cp.laneRun[i] })),
+			...cp.stubs.map((pts, i) => ({ pts, label: 'Out past the corridor to the edge', stage: 1, tint: 'red' as const, run: cp.stubRun[i] }))
 		];
 		// spots it may be able to spin on: the turning pad, the corner zones, along the corridors, and
 		// wherever it has spun already
@@ -3163,7 +3178,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		};
 		// direct: only from the line's own start or behind it (a lane taken from its corridor, not
 		// joined partway along)
-		const reach = (pts: Pt[], R: number, direct = false) => {
+		const reach = (pts: Pt[], R: number, direct = false, side = s / 2) => {
 			const T = pts[0],
 				hT = angOf(sub(pts[1], pts[0])),
 				u0 = dir(hT),
@@ -3183,7 +3198,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					const w = sub(X, T);
 					return { X, d: w[0] * u0[0] + w[1] * u0[1], o: w[0] * nn[0] + w[1] * nn[1] };
 				})
-				.filter((c) => Math.abs(c.o) <= s / 2 && c.d > -15 && c.d < (direct ? 0.05 : Lg - 0.3))
+				.filter((c) => Math.abs(c.o) <= side && c.d > -15 && c.d < (direct ? 0.05 : Lg - 0.3))
 				.sort((x, y) => Math.abs(x.d) - Math.abs(y.d));
 			let tries = 0;
 			for (const c of cands) {
@@ -3315,22 +3330,28 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			return roomAt(Z);
 		};
 		/** one straight drive out from a spot it can spin on, through Z, to the edge beyond */
+		const laneU = dir(cp.th);
 		const approach = (Z: Pt): Pt[] | null => {
 			let best: { steps: Step[]; pts: Pt[]; cost: number } | null = null;
 			const cands = live()
 				.map((X) => ({ X, d: len(sub(Z, X)) }))
 				.filter((c) => c.d > 0.8)
 				.sort((x, y) => x.d - y.d)
-				.slice(0, 40);
+				// only spots with a straight way through Z (a cheap check, before the costly one)
+				.map((c) => {
+					const h = angOf(sub(Z, c.X)),
+						u = dir(h);
+					return { ...c, h, u, t: rayHit(c.X, u, A).t - M };
+				})
+				.filter((c) => c.t >= c.d + 0.3)
+				.slice(0, 150);
 			for (const c of cands) {
 				if (best && c.d >= best.cost) break;
-				const h = angOf(sub(Z, c.X)),
-					u = dir(h);
-				const t = rayHit(c.X, u, A).t - M;
-				if (t < c.d + 0.3) continue;
+				const { h, u, t } = c;
 				const nv = navPlan(c.X, h);
 				if (!nv) continue;
-				const cost = nv.cost + t;
+				// along the lanes is best: the drive out plows a lane on the way
+				const cost = nv.cost + t + 3 * Math.abs(u[0] * laneU[1] - u[1] * laneU[0]);
 				if (!best || cost < best.cost) best = { steps: nv.steps, pts: [c.X, add(c.X, mul(u, t))], cost };
 			}
 			if (!best) return null;
@@ -3354,8 +3375,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			spots.push(Z1);
 			const orient = (pl: Pt[]) => (len(sub(pl[0], Z1)) <= len(sub(pl[pl.length - 1], Z1)) ? pl : pl.slice().reverse());
 			g.passes.forEach((pl0, k) => {
-				let r = reach(orient(pl0), Rz);
-				if (!r && k > 0) r = reach(orient(pl0).slice().reverse(), Rz);
+				let r = reach(orient(pl0), Rz, false, 0.08) ?? reach(orient(pl0), Rz);
+				if (!r && k > 0) r = reach(orient(pl0).slice().reverse(), Rz, false, 0.08) ?? reach(orient(pl0).slice().reverse(), Rz);
 				if (!r) {
 					unmade++;
 					return;
@@ -3380,35 +3401,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				lastPlow = null;
 				syncPose();
 			}
-			const left = cp.groups.filter((g) => g.zones.length && g.passes.length);
-			while (left.length) {
-				// the nearest corridor next, from its nearer zone
-				let bi = 0,
-					bz = 0,
-					bd = Infinity;
-				left.forEach((g, i) =>
-					g.zones.forEach((z, j) => {
-						const d = len(sub(z, pose.p));
-						if (d < bd) {
-							bd = d;
-							bi = i;
-							bz = j;
-						}
-					})
-				);
-				const g = left.splice(bi, 1)[0];
-				corridor(g, bz);
-			}
-			// bits of corridor left behind where a pass started partway along
-			for (const x of leftover) {
-				const r = reach(x.pts, Rz) ?? reach(x.pts.slice().reverse(), Rz);
-				if (!r || !freshRange(r.pts)) continue;
-				apply(r.steps);
-				syncPose();
-				green(r.pts, x.label);
-			}
 		}
-		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);
 
 		// ----- then the lanes between the corridors -----
 		let stuck = 0,
@@ -3425,7 +3418,25 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				L = len(d);
 			return L > 2 && (d[0] * lastDir[0] + d[1] * lastDir[1]) / L < -0.5 ? 4 : 0;
 		};
-		for (;;) {
+		// it mustn't get stuck at the far end: room to spin there (a little way on, into the corridor),
+		// or a spot to spin on where it started, to back out to
+		const canLeave = (pts: Pt[], steps: Step[]) => {
+			if (spinIn(pts[0])) return true;
+			// where it last spins before the lane: known to lead back out
+			let from: Pt | null = null;
+			for (const st of steps) if (st.kind === 'pivot') from = st.at!;
+			const e = pts[pts.length - 1],
+				u = dir(angOf(sub(e, pts[pts.length - 2])));
+			for (let d = 0; d <= 1.6; d += 0.2) {
+				const q = add(e, mul(u, d));
+				if (!inside(q, A) || (d > 0.4 && !clearRun(add(e, mul(u, 0.4)), q))) break;
+				// room there that leads somewhere, not a pocket of a corridor
+				if (spinIn(q)) return !from || !!route(q, from) || (hubD >= 0 && !!route(q, hub));
+			}
+			return false;
+		};
+		// the lanes in a list, as far as they can be reached
+		const runLoop = (todo: Sg[], last: boolean) => {
 		while (todo.length && guard-- > 0) {
 			syncPose();
 			// what has snow left on it, either way round
@@ -3461,7 +3472,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							const extra = c.x.stage === 1 ? -loopOn(c.pts) : 0;
 							if (pick && c.lb + extra >= pick.cost) continue;
 							const r = reach(c.pts, c.x.stage === 0 ? Rz : R, direct);
-							if (r && (!pick || r.cost + extra < pick.cost)) pick = { x: c.x, plan: r, cost: r.cost + extra };
+											if (r && (!pick || r.cost + extra < pick.cost) && (last || canLeave(r.pts, r.steps))) pick = { x: c.x, plan: r, cost: r.cost + extra };
 						}
 						if (pick) break;
 					}
@@ -3470,7 +3481,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (pick) break;
 			}
 			if (!pick) {
-				if (!fellBack) break;
+				if (!last) break;
 				stuck += todo.length;
 				todo.length = 0;
 				break;
@@ -3495,6 +3506,64 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			syncPose();
 		}
+		};
+		// part by part: a corridor, the one opposite it next, then the lanes between them
+		const leftG = cp.groups.filter((g) => g.zones.length && g.passes.length);
+		const partsLeft = new Set<number>([...cp.laneRun, ...cp.stubRun, ...leftG.flatMap((g) => g.runs)]);
+		const nearZone = (g: (typeof cp.groups)[number]) => {
+			let bz = 0,
+				bd = Infinity;
+			g.zones.forEach((z, j) => {
+				const d = len(sub(z, pose.p));
+				if (d < bd) {
+					bd = d;
+					bz = j;
+				}
+			});
+			return { bz, bd };
+		};
+		while (partsLeft.size) {
+			syncPose();
+			// the part with the nearest corridor still to make (or, with all made, the nearest lane)
+			let ri = -1,
+				bd = Infinity;
+			for (const r of partsLeft) {
+				let d = Infinity;
+				for (const g of leftG) if (g.runs.includes(r)) d = Math.min(d, nearZone(g).bd);
+				if (d === Infinity) for (const x of todo) if (x.run === r) d = Math.min(d, len(sub(x.pts[0], pose.p)), len(sub(x.pts[x.pts.length - 1], pose.p)));
+				if (d < bd) {
+					bd = d;
+					ri = r;
+				}
+			}
+			if (ri < 0) ri = partsLeft.values().next().value!;
+			partsLeft.delete(ri);
+			// its corridors, nearest first
+			for (;;) {
+				syncPose();
+				const mine = leftG.filter((g) => g.runs.includes(ri));
+				if (!mine.length) break;
+				const g = mine.reduce((x, y) => (nearZone(y).bd < nearZone(x).bd ? y : x));
+				leftG.splice(leftG.indexOf(g), 1);
+				corridor(g, nearZone(g).bz);
+			}
+			// bits of corridor left behind where a pass started partway along
+			for (const x of leftover.splice(0)) {
+				const r = reach(x.pts, Rz, false, 0.08) ?? reach(x.pts.slice().reverse(), Rz, false, 0.08) ?? reach(x.pts, Rz) ?? reach(x.pts.slice().reverse(), Rz);
+				if (!r || !freshRange(r.pts)) continue;
+				apply(r.steps);
+				syncPose();
+				green(r.pts, x.label);
+			}
+			// then its lanes
+			const mineL = todo.filter((x) => x.run === ri);
+			for (const x of mineL) todo.splice(todo.indexOf(x), 1);
+			runLoop(mineL, false);
+			todo.push(...mineL);
+		}
+		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);
+		for (;;) {
+		runLoop(todo, fellBack);
 		if (!todo.length || fellBack || guard <= 0) break;
 		// a corridor it can't get to: run the lanes on through where it would have been, out to the
 		// edge, and back out of them along their own track
