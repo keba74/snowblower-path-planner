@@ -24,6 +24,8 @@ export interface PlowSeg {
 	t1: number;
 	a: Pt;
 	b: Pt;
+	/** colour of a pass in Fewest spin zones: green makes room, red are the lanes */
+	tint?: 'green' | 'red';
 }
 
 export class SnowFx {
@@ -99,21 +101,27 @@ export class SnowFx {
 		}
 		ctx.stroke();
 		ctx.restore();
-		// passes still to come
-		ctx.save();
-		ctx.strokeStyle = 'rgba(255,122,26,0.9)';
-		ctx.lineWidth = 2;
-		ctx.beginPath();
-		for (const s of this.segs) {
-			if (s.t1 <= t) continue;
-			const f = s.t0 >= t ? 0 : (t - s.t0) / (s.t1 - s.t0 || 1);
-			const a = px([s.a[0] + (s.b[0] - s.a[0]) * f, s.a[1] + (s.b[1] - s.a[1]) * f]),
-				b = px(s.b);
-			ctx.moveTo(a.x, a.y);
-			ctx.lineTo(b.x, b.y);
+		// passes still to come, in their own colour where they have one
+		for (const [tint, col] of [
+			[undefined, 'rgba(255,122,26,0.9)'],
+			['green', 'rgba(61,220,151,0.95)'],
+			['red', 'rgba(255,59,78,0.95)']
+		] as const) {
+			ctx.save();
+			ctx.strokeStyle = col;
+			ctx.lineWidth = 2;
+			ctx.beginPath();
+			for (const s of this.segs) {
+				if (s.t1 <= t || s.tint !== tint) continue;
+				const f = s.t0 >= t ? 0 : (t - s.t0) / (s.t1 - s.t0 || 1);
+				const a = px([s.a[0] + (s.b[0] - s.a[0]) * f, s.a[1] + (s.b[1] - s.a[1]) * f]),
+					b = px(s.b);
+				ctx.moveTo(a.x, a.y);
+				ctx.lineTo(b.x, b.y);
+			}
+			ctx.stroke();
+			ctx.restore();
 		}
-		ctx.stroke();
-		ctx.restore();
 	}
 
 	/** t: playback position; flight: how long a throw stays in the air, in the same units. */

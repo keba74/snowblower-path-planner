@@ -378,7 +378,7 @@
 		});
 		out.sort((a, b) => a.t - b.t);
 		fx?.set(out, frame);
-		const segs: PlowSeg[] = TL.filter((e) => !e.pivot && result!.steps[e.si].kind === 'plow').map((e) => ({ t0: e.t0, t1: e.t1, a: e.a!, b: e.b! }));
+		const segs: PlowSeg[] = TL.filter((e) => !e.pivot && result!.steps[e.si].kind === 'plow').map((e) => ({ t0: e.t0, t1: e.t1, a: e.a!, b: e.b!, tint: result!.steps[e.si].tint }));
 		const f = frame!;
 		const shapes = S.areas.filter((a) => runIds.includes(a.id) && a.outer.length >= 3).map((a) => ({ outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)) }));
 		fx?.setPlan(shapes, segs, DEFAULTS.width);
@@ -975,7 +975,7 @@
 			}}
 		/>
 		<label class="check"><input type="checkbox" bind:checked={showSnow} onchange={showPose} /> Show thrown snow and the piles it leaves</label>
-		<p class="hint">While playing, the area shows as snow. Ground disappears from it as it is plowed, and orange lines show the passes still to come. Rewind to the start to see the whole plan again.</p>
+		<p class="hint">While playing, the area shows as snow. Ground disappears from it as it is plowed, and orange lines show the passes still to come (green and red in Fewest spin zones). Rewind to the start to see the whole plan again.</p>
 		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!result?.steps.length}>Back to the whole plan</button></div>
 		<p class="step">{stepText}</p>
 
