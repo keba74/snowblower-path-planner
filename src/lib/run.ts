@@ -497,7 +497,7 @@ export function buildRun(
 		remap.set(i, seq.length);
 		const p = st.pts,
 			d = sub(p[p.length - 1], p[p.length - 2]);
-		hd = st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]);
+		hd = st.h1 ?? (st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]));
 		seq.push(st);
 	});
 	for (const st of seq)

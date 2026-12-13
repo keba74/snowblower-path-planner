@@ -91,6 +91,8 @@ export interface Step {
 	zone?: boolean;
 	/** Ideal reference: a spin allowed anywhere, even where the real machine might get stuck */
 	free?: boolean;
+	/** heading at the end when it isn't the last stretch's direction (a curve round the middle of the tracks) */
+	h1?: number;
 	/** which way the spin turns: +1 counter-clockwise, -1 clockwise (the shorter way if not set) */
 	way?: number;
 	/** a spin whose `at` is the middle of the tracks it turns round, with the steps on either side lined up to it */
@@ -1769,7 +1771,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			const p = st.pts,
 				d = sub(p[p.length - 1], p[p.length - 2]);
-			hd = st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]);
+			hd = st.h1 ?? (st.kind === 'reverse' ? Math.atan2(-d[1], -d[0]) : Math.atan2(d[1], d[0]));
 			seq.push(st);
 		}
 		raw.length = 0;
@@ -1779,13 +1781,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Ground cleared so far, in driving order. A spin needs its whole circle inside the area and
 	// cleared, since fresh snow on any side gets the machine stuck front or back.
 	const lanesMode = laneLike;
-	// the edge laps find their way over cleared ground the same way, in every pattern
-	const useE = lanesMode || nLaps > 0;
+	// every pattern finds its way over cleared ground on this grid
 	const E = makeGrid(A, cell);
 	// spins are checked on the fine grid, the same way the finished plan is checked
-	const Ef = useE ? makeGrid(A, G.cell) : E;
+	const Ef = makeGrid(A, G.cell);
 	const stampE = (pts: Pt[]) => {
-		if (!useE) return;
 		// a cell counts as cleared only when the blade covers it, not just touches it
 		stamp(E, pts, hw - 0.5 * E.cell, 1, false);
 		stamp(Ef, pts, hw, 1, false);
@@ -1901,7 +1901,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const a = st.pts[st.pts.length - 2],
 					b = st.pts[st.pts.length - 1];
 				p = b;
-				h = angOf(st.kind === 'reverse' ? sub(a, b) : sub(b, a));
+				h = st.h1 ?? angOf(st.kind === 'reverse' ? sub(a, b) : sub(b, a));
 			}
 		}
 		return { p, h };
@@ -1981,7 +1981,37 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 				if (aside) break;
 			}
-			if (aside && aside.c < best) {
+			// or curve off forwards onto cleared ground beside it (no spin on the way, the body stays on
+			// cleared ground) until there is room for a full spin
+			let arcOut: { pts: Pt[]; X: Pt; c: number; h: number } | null = null;
+			{
+				const c0 = add(p, mul(dir(h), -BACK)),
+					behindL = P.machineLen - BACK;
+				for (const r of [0.5, 0.9, 1.4])
+					for (const sg of [1, -1]) {
+						const O = add(c0, mul(left(dir(h)), sg * r));
+						const pts: Pt[] = [p];
+						for (let th = 0.05; th <= Math.PI * 0.75; th += 0.05) {
+							const v = sub(c0, O),
+								cs = Math.cos(sg * th),
+								sn = Math.sin(sg * th);
+							const C: Pt = add(O, [v[0] * cs - v[1] * sn, v[0] * sn + v[1] * cs]),
+								hh = h + sg * th;
+							if (!spinWay(Ef, C, hh, hh, BACK, behindL, hw)) break;
+							pts.push(add(C, mul(dir(hh), BACK)));
+							if (spinIn(C)) {
+								const c = r * th;
+								if (!arcOut || c < arcOut.c) arcOut = { pts, X: C, c: r * th, h: hh };
+								break;
+							}
+						}
+					}
+			}
+			const bestAside = aside ? aside.c : Infinity;
+			if (arcOut && arcOut.c < Math.min(best, bestAside)) {
+				out.push({ kind: 'transit', pts: arcOut.pts, label: 'Curve off onto cleared ground', h1: arcOut.h });
+				X = arcOut.X;
+			} else if (aside && aside.c < best) {
 				if (aside.st) out.push(aside.st);
 				else out.push({ kind: 'reverse', pts: [p, aside.q], label: 'Line up to turn' });
 				out.push(mkPivot(aside.q, aside.h2, 'Quarter turn toward cleared ground'));
@@ -2214,7 +2244,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		syncPose();
 	}
 	function goHome() {
-		if (lanesMode && hubD >= 0) {
+		if (hubD >= 0) {
 			syncPose();
 			const tr = treeRoute(entrySpine, hubD);
 			const nv = navPlan(hub, h0);
@@ -2226,7 +2256,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		goTo(null, 0);
 	}
-	const pass = (nd: PNode, second: boolean) => (lanesMode ? lanePass(nd, second) : runPass(nd, second));
+	// every pattern: on to the next pass by the tree or straight over cleared ground, whichever is
+	// shorter, and turn off into cleared room instead of backing all the way out where it can
+	const pass = (nd: PNode, second: boolean) => lanePass(nd, second);
 
 	// ----- edge laps: round every edge at the end, inside to outside, the last one along the edge -----
 	// Each lap is the same ring pushed out a pass at a time. A ring with no sharp inside corner is one
