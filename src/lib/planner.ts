@@ -10,6 +10,7 @@
 // until nothing worthwhile is left.
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
+import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
 export type Pt = [number, number];
 export type Mode = 'curves' | 'spin' | 'lanes' | 'zones';
 
@@ -42,6 +43,8 @@ export interface PlanOptions {
 	noShrink?: boolean;
 	/** Heading on arrival at the entry, when the machine comes in along a pathway. */
 	entryHeading?: number;
+	/** Laps round the edges at the end, inside to outside, the last one along the edge (0 to 3). */
+	edgeLaps?: number;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -667,7 +670,44 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		hw = P.width / 2,
 		R = P.radius;
 	const halfFoot = Math.hypot(P.machineLen, P.machineWid) / 2;
-	const reach = (p: Pt, d: Pt) => Math.max(0, rayHit(p, d, A).t - P.margin);
+	// ----- edge laps: leave a band along every edge for laps at the end, inside to outside -----
+	const rings0 = shapeRings(A.outer, A.holes);
+	const area0 = ringsArea(rings0);
+	let nLaps = Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
+	// fewer laps where the band would take most of the area
+	while (nLaps > 0 && ringsArea(inset(rings0, P.margin + nLaps * s)) < 0.2 * area0) nLaps--;
+	let lapRings: LapRing[] = [],
+		rhoL = R;
+	if (nLaps > 0) {
+		const cK = P.margin + hw + (nLaps - 1) * s,
+			plainLen = ringsLen(inset(rings0, cK));
+		// corners rounded to the curve radius, or tighter where that would cut off much of the lap
+		let rr = roundedRing(rings0, cK, rhoL);
+		while (rhoL > 2 * FT + 1e-9 && ringsLen(rr) < 0.85 * plainLen) {
+			rhoL = Math.max(2 * FT, rhoL / 2);
+			rr = roundedRing(rings0, cK, rhoL);
+		}
+		lapRings = rr.map((r) => lapRing(r, rhoL));
+		if (!lapRings.length) nLaps = 0;
+		else if (rhoL < R - 1e-6)
+			warnings.push(`The edge laps turn the corners on ${Math.round((rhoL / FT) * 10) / 10} ft curves, since ${Math.round(R / FT)} ft curves would cut most of the corners off.`);
+	}
+	const band = nLaps * s;
+	/** how far the passes stop short of the edges: the margin, plus the band left for the edge laps */
+	const M = P.margin + band;
+	const reach = (p: Pt, d: Pt) => Math.max(0, rayHit(p, d, A).t - M);
+	const reach0 = (p: Pt, d: Pt) => Math.max(0, rayHit(p, d, A).t - P.margin);
+	const edgeSegs: [Pt, Pt][] = rings0.flatMap((r) => r.map((p, i) => [p, r[(i + 1) % r.length]] as [Pt, Pt]));
+	const edgeDist = (p: Pt) => {
+		let m = Infinity;
+		for (const [a, b] of edgeSegs) {
+			const e = sub(b, a),
+				L2 = e[0] * e[0] + e[1] * e[1],
+				t = L2 > 0 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / L2)) : 0;
+			m = Math.min(m, len(sub(p, add(a, mul(e, t)))));
+		}
+		return m;
+	};
 
 	const bb = A.outer.reduce(
 		(m, p) => [Math.min(m[0], p[0]), Math.min(m[1], p[1]), Math.max(m[2], p[0]), Math.max(m[3], p[1])],
@@ -676,6 +716,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let cell = P.cell;
 	while (((bb[2] - bb[0]) / cell) * ((bb[3] - bb[1]) / cell) > 250000) cell *= 1.4;
 	const g = makeGrid(A, cell);
+	/** room to spin on what the plan has cleared so far; the edge band is still snow then */
+	const spinG = (p: Pt) => spinOK(g, p, halfFoot + g.cell) && (band === 0 || edgeDist(p) >= M + halfFoot);
+	// the edge band is left for the laps, so the passes inside don't try to reach it
+	if (band > 0)
+		for (let k = 0; k < g.ins.length; k++)
+			if (g.ins[k] && edgeDist([g.x0 + ((k % g.nx) + 0.5) * g.cell, g.y0 + (Math.floor(k / g.nx) + 0.5) * g.cell]) < M - 0.05) {
+				g.ins[k] = 0;
+				g.nIn--;
+			}
 
 	// ----- build context: families of nodes, committed or tried out -----
 	let nextId = 0,
@@ -753,7 +802,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** First point along the entry spine where the whole spin circle is cleared. */
 	function findSpin(): number {
 		const sp = entrySpine!;
-		for (let d = halfFoot; d <= sp.len; d += 0.1) if (spinOK(g, pointAt(sp.pts, d).p, halfFoot + g.cell)) return d;
+		for (let d = halfFoot; d <= sp.len; d += 0.1) if (spinG(pointAt(sp.pts, d).p)) return d;
 		return -1;
 	}
 	function rootLine(h: number, kind: NodeKind, label: string): PNode | null {
@@ -843,7 +892,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let n = 0;
 		for (let d = c.straightFrom; d <= c.len + 1e-6; d += s) {
 			const p = pointAt(c.pts, d).p;
-			const can = (q: Pt) => spinOK(g, q, halfFoot + g.cell) && (!strict || circleIn(q));
+			const can = (q: Pt) => spinG(q) && (!strict || circleIn(q));
 			if (!can(p)) {
 				// Optimized lanes: next to a border there is no room to spin, so spin a little further in
 				// and shift over on a gentle S-curve.
@@ -927,7 +976,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const made: PNode[] = [];
 		for (let d = con.len; d >= con.straightFrom; d -= 0.1) {
 			const p = pointAt(con.pts, d).p;
-			if (!spinOK(g, p, halfFoot + g.cell) || !circleIn(p)) continue;
+			if (!spinG(p) || !circleIn(p)) continue;
 			for (const side of [1, -1]) {
 				const hl = h + (side * Math.PI) / 2,
 					L = reach(p, dir(hl));
@@ -967,15 +1016,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let prev: Iv[] = [];
 		const SPREAD = 3,
 			MINLEN = 2 * (hw + s) + 2 * halfFoot + 0.5;
-		for (let v = v0 + P.margin + hw; v <= v1 - P.margin - hw + 1e-6; v += s) {
+		for (let v = v0 + M + hw; v <= v1 - M - hw + 1e-6; v += s) {
 			const cur: Iv[] = [];
 			let a: number | null = null;
 			for (let u = u0; u <= u1 + 0.1; u += 0.1) {
 				const inn = u <= u1 && inside(at(u, v), A);
 				if (inn && a === null) a = u;
 				if (!inn && a !== null) {
-					const ua = a + P.margin + 0.05,
-						ub = u - 0.1 - P.margin;
+					const ua = a + M + 0.05,
+						ub = u - 0.1 - M;
 					if (ub - ua >= MINLEN) cur.push({ v, ua, ub });
 					a = null;
 				}
@@ -1044,7 +1093,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const findS = (from: number) => {
 				for (let d = con.len; d >= from; d -= 0.1) {
 					const p = pointAt(con.pts, d).p;
-					if (spinOK(g0, p, halfFoot + g0.cell) && circleIn(p)) return d;
+					if (spinG(p) && circleIn(p)) return d;
 				}
 				return -1;
 			};
@@ -1248,7 +1297,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						corridorSides(con, f);
 						for (let d = con.len; d >= f && !ok; d -= 0.1) {
 							const p = pointAt(con.pts, d).p;
-							ok = spinOK(g, p, halfFoot + g.cell) && circleIn(p);
+							ok = spinG(p) && circleIn(p);
 						}
 					});
 					if (ok) {
@@ -1506,11 +1555,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Ground cleared so far, in driving order. A spin needs its whole circle inside the area and
 	// cleared, since fresh snow on any side gets the machine stuck front or back.
 	const lanesMode = laneLike;
+	// the edge laps find their way over cleared ground the same way, in every pattern
+	const useE = lanesMode || nLaps > 0;
 	const E = makeGrid(A, cell);
 	// spins are checked on the fine grid, the same way the finished plan is checked
-	const Ef = lanesMode ? makeGrid(A, G.cell) : E;
+	const Ef = useE ? makeGrid(A, G.cell) : E;
 	const stampE = (pts: Pt[]) => {
-		if (!lanesMode) return;
+		if (!useE) return;
 		// a cell counts as cleared only when the blade covers it, not just touches it
 		stamp(E, pts, hw - 0.5 * E.cell, 1, false);
 		stamp(Ef, pts, hw, 1, false);
@@ -1919,6 +1970,276 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	}
 	const pass = (nd: PNode, second: boolean) => (lanesMode ? lanePass(nd, second) : runPass(nd, second));
 
+	// ----- edge laps: round every edge at the end, inside to outside, the last one along the edge -----
+	// Each lap is the same ring pushed out a pass at a time. A ring with no sharp inside corner is one
+	// loop: in from cleared ground on a gentle S-curve, round, then S-curve out onto the next lap. At a
+	// sharp inside corner the lap can't curve round on fresh snow, so it runs on straight into the cleared
+	// middle and the next stretch starts straight from there.
+	const lapLabel = (j: number) => `Edge lap ${nLaps - j + 1} of ${nLaps}${j === 1 ? ', along the edge' : ''}`;
+	/** vertices along ring v from index i covering about L metres */
+	const span = (v: Pt[], L: number) => Math.max(2, Math.ceil(L / 0.25));
+	/** S-curve length to move over by o with curves no tighter than rhoL (cosine profile) */
+	const sLenFor = (o: number) => Math.max(1.5, Math.PI * Math.sqrt((Math.abs(o) * rhoL) / 2));
+	const prof = (x: number) => (1 - Math.cos(Math.PI * Math.max(0, Math.min(1, x)))) / 2;
+	function plowLap(pts: Pt[], label: string) {
+		raw.push({ kind: 'plow', pts, label });
+		stampE(pts);
+		lastPlow = null;
+		syncPose();
+	}
+	function lapLoop(L: LapRing): boolean {
+		const v = L.v,
+			N = v.length;
+		const oIn = hw + halfFoot + 0.25;
+		const nIn = span(v, sLenFor(oIn));
+		// where to come in: try spots round the ring, keep the cheapest way there
+		let best: { a: number; steps: Step[]; cost: number } | null = null;
+		for (let q = 0; q < 12; q++) {
+			const a = Math.floor((q * N) / 12);
+			const lead = offsetStretch(v, a, a + nIn, (i) => -oIn * (1 - prof((i - a) / nIn)));
+			const p0 = lead[0];
+			if (!inside(p0, A)) continue;
+			const nv = navPlan(p0, angOf(sub(lead[1], lead[0])));
+			if (nv && (!best || nv.cost < best.cost)) best = { a, steps: nv.steps, cost: nv.cost };
+		}
+		if (!best) return false;
+		apply(best.steps);
+		let a = best.a;
+		const lead = offsetStretch(v, a, a + nIn, (i) => -oIn * (1 - prof((i - a) / nIn)));
+		a += nIn;
+		const loop0 = offsetStretch(v, a, a + N, () => 0);
+		const r0 = plowFresh(lead.concat(loop0.slice(1)), lapLabel(nLaps), false, false, true);
+		if (!r0) return true;
+		syncPose();
+		for (let j = nLaps - 1; j >= 1; j--) {
+			const o0 = (nLaps - j - 1) * s,
+				nS = span(v, sLenFor(s));
+			const sc = offsetStretch(v, a + N, a + N + nS, (i) => o0 + s * prof((i - a - N) / nS));
+			a += nS;
+			const loop = offsetStretch(v, a + N, a + 2 * N, () => o0 + s);
+			plowLap(sc.concat(loop.slice(1)), lapLabel(j));
+		}
+		// off the last lap onto cleared ground where it can turn
+		const oL = (nLaps - 1) * s,
+			oOut = Math.max(0, halfFoot + 0.15 - (hw + P.margin + oL)) + 0.3;
+		const nO = span(v, sLenFor(oOut));
+		const out = offsetStretch(v, a + N, a + N + nO, (i) => oL - oOut * prof((i - a - N) / nO));
+		raw.push({ kind: 'transit', pts: out, label: 'Drive in onto cleared ground' });
+		lastPlow = null;
+		syncPose();
+		return true;
+	}
+	function lapRun(L: LapRing, run: [number, number], j: number): boolean {
+		const v = L.v,
+			o = (nLaps - j) * s;
+		const mid = offsetStretch(v, run[0], run[1], () => o);
+		if (polyLen(mid) < 0.3) return true;
+		const t0 = sub(mid[1], mid[0]),
+			t1 = sub(mid[mid.length - 1], mid[mid.length - 2]);
+		const u0 = mul(t0, 1 / len(t0)),
+			u1 = mul(t1, 1 / len(t1));
+		const end = mid[mid.length - 1],
+			ext = Math.min(band + 2 * halfFoot + 0.6, reach0(end, u1));
+		for (const lead of [band + 1.2, band + 0.4, 1, 0.3]) {
+			const Ld = Math.min(lead, reach0(mid[0], mul(u0, -1)));
+			const p0 = add(mid[0], mul(u0, -Ld));
+			const nv = navPlan(p0, angOf(u0));
+			if (!nv) continue;
+			apply(nv.steps);
+			const pts = [p0, ...mid, add(end, mul(u1, ext))];
+			plowFresh(pts, lapLabel(j), false, false, true);
+			// it can back up along this stretch to the spot where it last spun
+			const spun = nv.steps.filter((x) => x.kind === 'pivot').pop();
+			lastPlow = spun && len(sub(spun.at!, p0)) > 0.05 ? [spun.at!, ...pts] : pts;
+			syncPose();
+			return true;
+		}
+		return false;
+	}
+	/** Straight passes in and back out into whatever snow is left, mostly corners the laps can't turn into. */
+	function cornerPokes() {
+		const minA = 0.12 / (E.cell * E.cell);
+		// only snow the blade can reach: not the thin strip it always stops short of at the edge
+		const want = new Uint8Array(E.ins.length);
+		for (let k = 0; k < E.ins.length; k++)
+			if (E.ins[k]) {
+				const dd = edgeDist([E.x0 + ((k % E.nx) + 0.5) * E.cell, E.y0 + (Math.floor(k / E.nx) + 0.5) * E.cell]);
+				if (dd > P.margin + E.cell) want[k] = 1;
+			}
+		const snowy = (k: number) => want[k] && !isClear(E, k);
+		/** reachable snow under a straight pass */
+		const gainOf = (a: Pt, b: Pt) => {
+			let n = 0;
+			const seen = new Set<number>(),
+				L = len(sub(b, a)),
+				u = mul(sub(b, a), 1 / Math.max(1e-9, L)),
+				nn = left(u);
+			for (let d = 0; d <= L; d += E.cell * 0.5)
+				for (let o = -hw + 0.5 * E.cell; o <= hw - 0.5 * E.cell + 1e-9; o += E.cell * 0.5) {
+					const k = cellAt(E, add(add(a, mul(u, d)), mul(nn, o)));
+					if (k >= 0 && !seen.has(k)) {
+						seen.add(k);
+						if (snowy(k)) n++;
+					}
+				}
+			return n;
+		};
+		const failed = new Set<number>();
+		for (let it = 0; it < 80; it++) {
+			syncPose();
+			// patches of snow left in the edge band
+			const seen = new Uint8Array(E.ins.length);
+			let pick: number[] | null = null,
+				pickD = Infinity;
+			for (let k0 = 0; k0 < E.ins.length; k0++) {
+				if (seen[k0] || !snowy(k0)) continue;
+				const blob: number[] = [],
+					st = [k0];
+				seen[k0] = 1;
+				while (st.length) {
+					const k = st.pop()!;
+					blob.push(k);
+					const i = k % E.nx,
+						jj = Math.floor(k / E.nx);
+					for (let di = -1; di <= 1; di++)
+						for (let dj = -1; dj <= 1; dj++) {
+							const ii = i + di,
+								j2 = jj + dj;
+							if (ii < 0 || j2 < 0 || ii >= E.nx || j2 >= E.ny) continue;
+							const kk = j2 * E.nx + ii;
+							if (seen[kk] || !snowy(kk)) continue;
+							seen[kk] = 1;
+							st.push(kk);
+						}
+				}
+				if (blob.length < minA || failed.has(Math.min(...blob))) continue;
+				let d = Infinity;
+				for (const k of blob) d = Math.min(d, len(sub([E.x0 + ((k % E.nx) + 0.5) * E.cell, E.y0 + (Math.floor(k / E.nx) + 0.5) * E.cell], pose.p)));
+				if (d < pickD) {
+					pickD = d;
+					pick = blob;
+				}
+			}
+			if (!pick) break;
+			const ctr = (k: number): Pt => [E.x0 + ((k % E.nx) + 0.5) * E.cell, E.y0 + (Math.floor(k / E.nx) + 0.5) * E.cell];
+			const targets = pick.filter((_, i) => i % Math.max(1, Math.floor(pick!.length / 10)) === 0).map(ctr);
+			type Cand = { X: Pt; u: Pt; L: number; gain: number; est: number };
+			const cands: Cand[] = [];
+			for (const T of targets)
+				for (let q = 0; q < 32; q++) {
+					const u = dir((q * Math.PI) / 16);
+					let X: Pt | null = null,
+						dX = 0;
+					for (let d = 0.3; d <= 8; d += 0.2) {
+						const x = sub(T, mul(u, d));
+						const kx = cellAt(E, x);
+						if (kx < 0 || !E.ins[kx]) break;
+						if (spinIn(x)) {
+							X = x;
+							dX = d;
+							break;
+						}
+					}
+					if (!X) continue;
+					const L = Math.min(reach0(X, u), dX + 6);
+					if (L < dX - 0.2) continue;
+					const seg: Pt[] = [X, add(X, mul(u, L))];
+					const fr = freshRange(seg);
+					if (!fr) continue;
+					const gain = gainOf(X, add(X, mul(u, fr[1])));
+					if (gain < 3) continue;
+					cands.push({ X, u, L: fr[1], gain, est: len(sub(X, pose.p)) + 2 * fr[1] });
+				}
+			cands.sort((x, y) => y.gain / y.est - x.gain / x.est);
+			let best: { c: Cand; steps: Step[]; score: number } | null = null;
+			for (const c of cands.slice(0, 6)) {
+				const nv = navPlan(c.X, angOf(c.u));
+				if (!nv) continue;
+				const score = c.gain / (nv.cost + 2 * c.L + 1);
+				if (!best || score > best.score) best = { c, steps: nv.steps, score };
+			}
+			if (!best) {
+				failed.add(Math.min(...pick));
+				continue;
+			}
+			apply(best.steps);
+			const { X, u, L } = best.c;
+			const r = plowFresh([X, add(X, mul(u, L))], 'Corner clean-up', false, false, false);
+			if (r) raw.push({ kind: 'reverse', pts: [r.pts[r.pts.length - 1], X], label: 'Back up along the clean-up pass' });
+			lastPlow = null;
+			syncPose();
+		}
+	}
+	function runLaps() {
+		if (!nLaps || !lapRings.length) return;
+		// Start where there's room to turn and drive on over cleared ground. If the last pass ended
+		// where it can't (or on a turning pad with snow round it), go along the entry spine first.
+		syncPose();
+		const roomy = (p: Pt) => spinIn(p) && [0, 1, 2, 3].filter((q) => spinIn(add(p, mul(dir((q * Math.PI) / 2), 0.3)))).length >= 2;
+		if (!roomy(pose.p)) {
+			const sp = entrySpine!;
+			for (let d = sp.len; d >= 0; d -= 0.25) {
+				const q = pointAt(sp.pts, d);
+				if (!roomy(q.p)) continue;
+				const nv = navPlan(q.p, q.h);
+				if (nv) apply(nv.steps);
+				else {
+					goTo(sp, d);
+					syncPose();
+				}
+				break;
+			}
+		}
+		const todo = lapRings.slice();
+		let missed = 0;
+		while (todo.length) {
+			syncPose();
+			const dTo = (L: LapRing) => Math.min(...L.v.map((p) => len(sub(p, pose.p))));
+			const L = todo.reduce((x, y) => (dTo(y) < dTo(x) ? y : x));
+			todo.splice(todo.indexOf(L), 1);
+			if (!L.runs.length) {
+				if (!lapLoop(L)) missed++;
+				continue;
+			}
+			// the stretches in order round the ring, starting with the nearest
+			const st = L.runs.map((r) => offsetStretch(L.v, r[0], r[0], () => 0)[0]);
+			let s0 = 0;
+			st.forEach((p, i) => {
+				if (len(sub(p, pose.p)) < len(sub(st[s0], pose.p))) s0 = i;
+			});
+			for (let j = nLaps; j >= 1; j--)
+				for (let q = 0; q < L.runs.length; q++)
+					if (!lapRun(L, L.runs[(s0 + q) % L.runs.length], j)) {
+						missed++;
+					}
+		}
+		if (missed) warnings.push(`${missed} edge lap stretches can't start from cleared ground, so short straight passes in and back out clear that edge instead.`);
+		cornerPokes();
+		// back to where the way home starts
+		syncPose();
+		const sp = entrySpine!;
+		if (hubD >= 0) {
+			const nv = navPlan(hub, h0);
+			if (nv) {
+				apply(nv.steps);
+				curNode = sp;
+				curD = hubD;
+				return;
+			}
+		}
+		for (let d = sp.len; d >= 0; d -= 0.25) {
+			const q = pointAt(sp.pts, d);
+			if (!spinIn(q.p)) continue;
+			const nv = navPlan(q.p, q.h);
+			if (!nv) continue;
+			apply(nv.steps);
+			curNode = sp;
+			curD = d;
+			return;
+		}
+		warnings.push("After the edge laps there's no cleared way back to the entry spine.");
+	}
+
 	// ----- snow simulation: every plowing pass picks up the snow under its blade and throws it -----
 	const snow = new Float32Array(G.ins.length);
 	for (let k = 0; k < snow.length; k++) snow[k] = G.ins[k];
@@ -2102,6 +2423,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			pass(pick, false);
 		}
 	} else for (const nd of order) pass(nd, false);
+	runLaps();
 	goHome();
 	if (dock) move('reverse', [entry, dock], 'Back up to the dock');
 	flush();

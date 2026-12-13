@@ -55,6 +55,7 @@
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
 		{ k: 'margin', label: 'Stop short of edges by', unit: 'in', min: 0, max: 24, step: 1 },
 		{ k: 'throwDist', label: 'Snow throw distance', unit: 'ft', min: 3, max: 50, step: 1 },
+		{ k: 'edgeLaps', label: 'Edge laps at the end', unit: 'laps', min: 0, max: 3, step: 1, note: 'Laps round every edge as the last step, inside to outside, the last one right along the edge. A band this wide is left along the edges for them. Fewer laps where the area is too narrow.' },
 		{ k: 'extra', label: 'Most spines and branches per area', unit: '', min: 1, max: 80, step: 1, note: 'They are added automatically wherever snow is left.' }
 	];
 
@@ -205,7 +206,8 @@
 			margin: p.margin * IN,
 			throwDist: p.throwDist * FT,
 			extra: p.extra,
-			spinFallback: p.spinFallback
+			spinFallback: p.spinFallback,
+			edgeLaps: p.edgeLaps ?? 0
 		};
 	}
 	function clearPlan() {
