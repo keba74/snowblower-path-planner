@@ -241,6 +241,8 @@ export interface CorridorPlan {
 	lanes: Pt[][];
 	/** the same lanes, full length (for when a corridor can't be reached) */
 	full: Pt[][];
+	/** the tips of lanes beyond a corridor, each from the corridor out to the edge */
+	stubs: Pt[][];
 	/** each corridor: its spin zones (one at each end, or one when short) and its three passes */
 	groups: { zones: Pt[]; passes: Pt[][] }[];
 }
@@ -357,6 +359,9 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 	const along0 = (g: { a: Pt; b: Pt }) => ((g.a[0] + g.b[0]) / 2) * nn0[0] + ((g.a[1] + g.b[1]) / 2) * nn0[1];
 	// an end with no corridor: the lanes there run on to the edge and back out
 	const open = new Set<string>();
+	/** where the corridor's outer edge meets each lane (run:lane:end), and the tips beyond it */
+	const cpos = new Map<string, number>();
+	const stubs: Pt[][] = [];
 	for (const [ri, r] of runs.entries())
 		for (const end of [0, 1]) {
 			// lanes side by side whose ends line up; where the ends jump (a step in the edge, or a
@@ -378,16 +383,37 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 					ends: Pt[] = [],
 					ins: number[] = [],
 					ws: number[] = [];
-				for (const i of c) {
+				// the corridor runs straight across: a line fitted to the lane ends, moved in until every
+				// lane reaches it (a pointed or bent end gets a straight corridor below the point, and the
+				// tips beyond are cleared afterwards by short passes out from it)
+				const vs = c.map((i) => along0(r.segs[i])),
+					ats = c.map(at),
+					mv = vs.reduce((x, y) => x + y, 0) / vs.length,
+					ma = ats.reduce((x, y) => x + y, 0) / ats.length;
+				let sxy = 0,
+					sxx = 0;
+				vs.forEach((v, j) => {
+					sxy += (v - mv) * (ats[j] - ma);
+					sxx += (v - mv) * (v - mv);
+				});
+				const slope = sxx > 1e-9 ? sxy / sxx : 0;
+				const res = vs.map((v, j) => ats[j] - (ma + slope * (v - mv)));
+				const shift = end ? Math.min(...res) : Math.max(...res);
+				for (const [j, i] of c.entries()) {
 					const g = r.segs[i];
 					const L = g.ub - g.ua,
 						w = Math.min(wc, L / 2);
-					const p = end ? g.b : g.a,
-						q: Pt = end ? [g.b[0] - u[0] * w, g.b[1] - u[1] * w] : [g.a[0] + u[0] * w, g.a[1] + u[1] * w];
+					const cu = ma + shift + slope * (vs[j] - mv); // where the corridor's outer edge meets this lane
+					const onLane = (uu: number): Pt => [g.a[0] + u[0] * (uu - g.ua), g.a[1] + u[1] * (uu - g.ua)];
+					cpos.set(`${ri}:${i}:${end}`, cu);
+					const p = onLane(cu),
+						q = onLane(end ? cu - w : cu + w);
 					polys.push(rectOf(p, q, half));
-					ends.push(end ? [g.b[0] - u[0] * (w / 2), g.b[1] - u[1] * (w / 2)] : [g.a[0] + u[0] * (w / 2), g.a[1] + u[1] * (w / 2)]);
+					ends.push(onLane(end ? cu - w / 2 : cu + w / 2));
 					ins.push(end ? -1 : 1);
 					ws.push(w);
+					// the tip beyond the corridor, plowed out from it
+					if (Math.abs((end ? g.ub : g.ua) - cu) > 0.3) stubs.push(end ? [p, g.b] : [p, g.a]);
 				}
 				const us = c.map(at);
 				bands.push({ polys, ends, ins, ws, lo: Math.min(...us), hi: Math.max(...us), runs: new Set([ri]) });
@@ -467,13 +493,15 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 				return;
 			}
 			const w = Math.min(wc, (g.ub - g.ua) / 2),
-				wa = open.has(`${ri}:${i}:0`) ? 0 : w,
-				wb = open.has(`${ri}:${i}:1`) ? 0 : w;
-			if (g.ub - g.ua - wa - wb > 0.3) {
-				lanes.push([[g.a[0] + u[0] * wa, g.a[1] + u[1] * wa], [g.b[0] - u[0] * wb, g.b[1] - u[1] * wb]]);
+				c0 = cpos.get(`${ri}:${i}:0`),
+				c1 = cpos.get(`${ri}:${i}:1`),
+				u0 = c0 === undefined ? g.ua : c0 + w,
+				u1 = c1 === undefined ? g.ub : c1 - w;
+			if (u1 - u0 > 0.3) {
+				lanes.push([[g.a[0] + u[0] * (u0 - g.ua), g.a[1] + u[1] * (u0 - g.ua)], [g.a[0] + u[0] * (u1 - g.ua), g.a[1] + u[1] * (u1 - g.ua)]]);
 				full.push([g.a, g.b]);
 			}
 		});
 	}
-	return { th, parts, corridors, zones, setup, setupKind, lanes, full, groups: out };
+	return { th, parts, corridors, zones, setup, setupKind, lanes, full, groups: out, stubs };
 }

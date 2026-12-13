@@ -3124,7 +3124,10 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const Rz = Math.min(R, P.zoneRadius ?? R);
 		type Sg = { pts: Pt[]; label: string; stage: number; tint: 'green' | 'red' };
 		// the lanes, plowed once the spin zones and corridors are made
-		const todo: Sg[] = cp.lanes.map((pts, i) => ({ pts, label: `Lane ${i + 1}`, stage: 1, tint: 'red' as const }));
+		const todo: Sg[] = [
+			...cp.lanes.map((pts, i) => ({ pts, label: `Lane ${i + 1}`, stage: 1, tint: 'red' as const })),
+			...cp.stubs.map((pts) => ({ pts, label: 'Out past the corridor to the edge', stage: 1, tint: 'red' as const }))
+		];
 		// spots it may be able to spin on: the turning pad, the corner zones, along the corridors, and
 		// wherever it has spun already
 		const spots: Pt[] = [hub];
