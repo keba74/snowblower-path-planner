@@ -291,6 +291,8 @@ export function buildRun(
 	// ----- routes over an area's cleared ground, spinning only where the spin circle is clear -----
 	function spinnable(g: Grid, p: Pt) {
 		const k = cellAt(g, p);
+		// the ideal reference spins anywhere inside the area
+		if (opts.mode === 'ideal') return k >= 0 && g.ins[k] === 1;
 		return k >= 0 && g.ins[k] === 1 && spinOK(g, p, halfFoot, Infinity);
 	}
 	function clearLine(g: Grid, a: Pt, b: Pt, needSpin: boolean) {

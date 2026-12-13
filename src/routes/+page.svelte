@@ -53,12 +53,12 @@
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
-		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
+		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
 		{ k: 'margin', label: 'Stop short of edges by', unit: 'in', min: 0, max: 24, step: 1 },
 		{ k: 'throwDist', label: 'Snow throw distance', unit: 'ft', min: 3, max: 50, step: 1 },
 		{ k: 'edgeLaps', label: 'Edge laps at the end', unit: 'laps', min: 0, max: 3, step: 1, note: 'Laps round every edge as the last step, inside to outside, the last one right along the edge. A band this wide is left along the edges for them. Fewer laps where the area is too narrow.' },
-		{ k: 'extra', label: 'Most spines and branches per area', unit: '', min: 1, max: 80, step: 1, note: 'They are added automatically wherever snow is left.' }
+		{ k: 'extra', label: 'Most spines and branches per area', unit: '', min: 1, max: 80, step: 1, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'They are added automatically wherever snow is left.' }
 	];
 
 	function setParam(k: keyof Params, v: number | string | boolean) {
@@ -238,7 +238,8 @@
 		{ k: 'spin', label: 'Spin corridors' },
 		{ k: 'lanes', label: 'Straight lanes' },
 		{ k: 'zones', label: 'Spin zones' },
-		{ k: 'twostep', label: 'Two-step' }
+		{ k: 'twostep', label: 'Two-step' },
+		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
 	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -815,8 +816,11 @@
 			<button role="radio" aria-checked={p.mode === 'twostep'} class:on={p.mode === 'twostep'} onclick={() => setParam('mode', 'twostep')}>
 				<b>Two-step (spin zones first)</b><span>Part 1 clears a spin zone at each end of the lanes. Part 2 runs one lane per line from zone to zone, back and forth, taking whichever lane is nearest next. The blower keeps running when it crosses cleared ground.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'ideal'} class:on={p.mode === 'ideal'} onclick={() => setParam('mode', 'ideal')}>
+				<b>Ideal (reference)</b><span>Plain back-and-forth lanes like Yarbo's own planner, spinning 90° and backing up a little anywhere, as if it never got stuck. The other patterns are measured against it. Spins on snow are orange.</span>
+			</button>
 		</div>
-		<p class="hint">{p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{#if p.mode === 'curves'}
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
@@ -848,25 +852,27 @@
 		{#if !result?.steps.length && !error}<p class="hint">{!S.areas.length ? 'Draw an area to see a path.' : !S.dock ? 'Set the dock to see a path.' : 'Draw a pathway from the dock into an area to see a path.'}</p>{/if}
 		{#if compare.length}
 			<table class="cmp">
-				<thead><tr><th>Pattern</th><th>Battery*</th><th>Over cleared**</th><th>Spins</th><th>Cleared</th></tr></thead>
+				<thead><tr><th>Pattern</th><th>Battery*</th><th>vs ideal</th><th>Over cleared**</th><th>Spins</th><th>Cleared</th></tr></thead>
 				<tbody>
 					{#each compare as c (c.k)}
-						{@const best = Math.min(...compare.filter((x) => x.s).map((x) => x.s!.effort))}
+						{@const best = Math.min(...compare.filter((x) => x.s && x.k !== 'ideal').map((x) => x.s!.effort))}
+						{@const ref = compare.find((x) => x.k === 'ideal')?.s}
 						<tr class:on={c.k === p.mode} onclick={() => setParam('mode', c.k)}>
 							<td>{c.label}</td>
 							{#if c.s}
 								<td class:best={c.s.effort === best}>{fmtFt(c.s.effort)}</td>
+								<td>{c.k === 'ideal' ? 'ref.' : ref ? `+${Math.round((100 * (c.s.effort - ref.effort)) / ref.effort)}%` : '…'}</td>
 								<td>{fmtFt(c.s.overD)}</td>
 								<td>{c.s.pivots}</td>
 								<td>{(c.s.coverage * 100).toFixed(1)}%</td>
 							{:else}
-								<td colspan="4" class="dim">working…</td>
+								<td colspan="5" class="dim">working…</td>
 							{/if}
 						</tr>
 					{/each}
 				</tbody>
 			</table>
-			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. Tap a row to switch pattern.</p>
+			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. "vs ideal" is how much more battery a pattern takes than the ideal reference, which spins anywhere. Tap a row to switch pattern.</p>
 		{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
@@ -882,7 +888,7 @@
 			<div><i style="border-color:#ffd166;border-top-style:dotted"></i>Pathway you drew</div>
 			<div><i style="border-color:var(--rev);border-top-style:dashed"></i>Back up on just-cleared snow</div>
 			<div><i style="border-color:var(--tr);border-top-width:2px"></i>Drive forward on cleared snow</div>
-			<div><i class="dot"></i>Spin on cleared corridor (red = not clear yet)</div>
+			<div><i class="dot"></i>Spin on cleared corridor (red = not clear yet, orange = ideal reference on snow)</div>
 			<div><i style="border-color:var(--ok);border-top-width:2px"></i>Throw over a throw line (blue: relayed toward one, red: onto cleared ground)</div>
 			<div><i class="sq"></i>Snow the plan doesn't reach</div>
 		</div>

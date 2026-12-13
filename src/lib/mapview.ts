@@ -19,7 +19,7 @@ export interface MapHandlers {
 	draftClosed(): void;
 }
 
-const C = { plow: '#ff7a1a', zone: '#4fc3ff', rev: '#b48cff', tr: '#e6eef2', bad: '#ff3b4e', ok: '#3ddc97', ice: '#bfe6ff' };
+const C = { plow: '#ff7a1a', zone: '#4fc3ff', rev: '#b48cff', tr: '#e6eef2', bad: '#ff3b4e', risk: '#ffb020', ok: '#3ddc97', ice: '#bfe6ff' };
 
 export class MapView {
 	map: Leaflet.Map;
@@ -226,8 +226,8 @@ export class MapView {
 					.addTo(st.zone ? this.gZone : this.gPath);
 			else if (st.kind === 'transit') L.polyline(ll(st.pts), { color: C.tr, weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
 			else if (st.kind === 'pivot' && !st.hub)
-				L.circleMarker(F.toLL(st.at!), { radius: 5, color: st.ok ? C.ice : C.bad, weight: 2, fillOpacity: st.ok ? 0.2 : 0.6 })
-					.bindTooltip(st.ok ? 'Spin on cleared corridor' : 'Spin on ground that is not fully cleared')
+				L.circleMarker(F.toLL(st.at!), { radius: 5, color: st.ok ? C.ice : st.free ? C.risk : C.bad, weight: 2, fillOpacity: st.ok ? 0.2 : 0.6 })
+					.bindTooltip(st.ok ? 'Spin on cleared ground' : st.free ? 'Spin on snow: the real machine might get stuck here' : 'Spin on ground that is not fully cleared')
 					.addTo(this.gSpin);
 			st.throwMarks?.forEach((t, i) => {
 				if (i % 2 && t.q >= 0) return; // thin out the good ones
