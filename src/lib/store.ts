@@ -12,6 +12,7 @@ export interface Params {
 	extra: number;
 	spinFallback: boolean;
 	edgeLaps: number;
+	zoneAccess: 'lane' | 'own';
 }
 
 export interface AreaState {
@@ -53,7 +54,7 @@ export interface SavedSite {
 	data: SiteState;
 }
 
-export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0 };
+export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0, zoneAccess: 'lane' };
 
 // Keys kept from the first versions so earlier saves still load.
 const KEY = 'yarbo-path-sites-v1';

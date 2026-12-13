@@ -12,7 +12,7 @@
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
 export type Pt = [number, number];
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep';
 
 export interface Area {
 	outer: Pt[];
@@ -43,6 +43,8 @@ export interface PlanOptions {
 	noShrink?: boolean;
 	/** Heading on arrival at the entry, when the machine comes in along a pathway. */
 	entryHeading?: number;
+	/** Two-step: drive out to a spin zone along one of the lanes, or straight at it on its own drive. */
+	zoneAccess?: 'lane' | 'own';
 	/** Laps round the edges at the end, inside to outside, the last one along the edge (0 to 3). */
 	edgeLaps?: number;
 }
@@ -80,6 +82,10 @@ export interface Step {
 	throwMarks?: ThrowMark[];
 	badThrow?: boolean;
 	second?: boolean;
+	/** a drive over cleared ground with the blower running */
+	blow?: boolean;
+	/** two-step: part 1, clearing the spin zones */
+	part1?: boolean;
 }
 
 export interface Grid {
@@ -601,7 +607,7 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 }
 
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
-	if ((opts.mode === 'lanes' || opts.mode === 'zones') && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+	if ((opts.mode === 'lanes' || opts.mode === 'zones' || opts.mode === 'twostep') && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// try the direction with the fewest lanes and the one across it; keep the one that clears
 		// more, or when they clear about the same, the one with less driving
 		const P0: PlanOptions = { ...DEFAULTS, ...opts };
@@ -621,7 +627,10 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 
 function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	const P: PlanOptions = { ...DEFAULTS, ...opts };
-	const laneLike = P.mode === 'lanes' || P.mode === 'zones';
+	const laneLike = P.mode === 'lanes' || P.mode === 'zones' || P.mode === 'twostep';
+	/** Two-step: spin zones first, then lanes in the order that drives least over cleared ground */
+	const twoStep = P.mode === 'twostep';
+	const STUB = 'Lane end behind spin zone';
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
 	const throwSet = new Set(area.throwEdges ?? []);
 	const warnings: string[] = [];
@@ -1016,7 +1025,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let prev: Iv[] = [];
 		const SPREAD = 3,
 			MINLEN = 2 * (hw + s) + 2 * halfFoot + 0.5;
-		for (let v = v0 + M + hw; v <= v1 - M - hw + 1e-6; v += s) {
+		const vLines: number[] = [];
+		for (let v = v0 + M + hw; v <= v1 - M - hw + 1e-6; v += s) vLines.push(v);
+		// two-step: one more line along the far edge, so no strip is left for a stray corridor
+		if (twoStep && vLines.length && v1 - M - hw - vLines[vLines.length - 1] > 0.1) vLines.push(v1 - M - hw);
+		for (const v of vLines) {
 			const cur: Iv[] = [];
 			let a: number | null = null;
 			for (let u = u0; u <= u1 + 0.1; u += 0.1) {
@@ -1056,7 +1069,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		for (const g of groups) g.uc = g.end < 0 ? g.maxU + hw + s + 0.05 : g.minU - hw - s - 0.05;
 		const hasZone = (g: Grp) => (g.halves?.length ?? 0) > 0;
-		const okG = (g: Grp | undefined): g is Grp => !!g && g.items.length >= 8;
+		const okG = (g: Grp | undefined): g is Grp => !!g && g.items.length >= (twoStep ? 3 : 8);
 
 		// the zone's centre pass, both ways along the lane ends from its spin spot, no further than its lanes
 		function zone(g: Grp, S: Pt, parent: PNode, attachD: number, kind: NodeKind, label: string) {
@@ -1079,9 +1092,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let nZ = 0;
 		// a lane out to group g's zone, widened at its far end, then the zone across the lane ends there
 		function reachZone(g: Grp, parent: PNode, attachD: number, start: Pt, vLine: number) {
-			const hU = g.end > 0 ? laneH : laneH + Math.PI;
+			let hU = g.end > 0 ? laneH : laneH + Math.PI;
 			const target = g.uc + g.end * 0.75;
-			const L = Math.min(reach(start, dir(hU)), Math.abs(target - uOf(start)));
+			let L = Math.min(reach(start, dir(hU)), Math.abs(target - uOf(start)));
+			if (twoStep && P.zoneAccess === 'own') {
+				// its own drive, straight at the middle of the zone
+				const T = at(target, (g.vLo + g.vHi) / 2),
+					dv = sub(T, start);
+				if (len(dv) > 1) {
+					hU = angOf(dv);
+					L = Math.min(reach(start, dir(hU)), len(dv));
+				}
+			}
 			if (L < 1) return false;
 			nZ++;
 			family(parent);
@@ -1128,7 +1150,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (best) {
 			for (const g of [best.lo, best.hi]) {
 				if (!okG(g) || g.halves) continue;
-				if (Math.abs(uh - g.uc) <= 2.5) {
+				if (Math.abs(uh - g.uc) <= (twoStep ? 0.75 : 2.5)) {
 					nZ++;
 					commit(() => {
 						const hs = zone(g, hub, entrySpine!, hubD, 'corridor', `Spin zone ${nZ}`);
@@ -1166,14 +1188,73 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (hasZone(Y)) queue.push(Y);
 			}
 		}
-		// lanes off every zone (and passes along it instead of short stubs behind it)
+		added += nZ;
+		if (twoStep) {
+			// Two-step: one lane per line, from the zone at one end straight to the zone at the other, so
+			// it can spin there and take the next lane straight back. Short stubs behind a zone, out to
+			// the edge, are plowed in and backed out of.
+			// only a zone half that got widened into a 3-pass strip has room to spin on
+			const widened = (n: PNode) => nodes.some((o) => o.parent === n && o.kind === 'side');
+			const halfAt0 = (g: Grp, v: number) => {
+				for (const h of g.halves ?? []) {
+					if (!widened(h.n)) continue;
+					const d = (v - h.v) * h.sgn;
+					if (d >= -1e-6 && d <= h.n.len + 1e-6) {
+						const dd = Math.max(0, Math.min(h.n.len, d));
+						// the zone must be cleared wide enough to spin there, or close by to curve over from
+						for (let e = 0; e <= 1.5; e += 0.1)
+							for (const sg of [1, -1]) {
+								const x = dd + sg * e;
+								if (x < 0 || x > h.n.len) continue;
+								const q = pointAt(h.n.pts, x).p;
+								if (spinG(q) && circleIn(q)) return { n: h.n, d: dd };
+							}
+						return null;
+					}
+				}
+				return null;
+			};
+			// decided before any lane is added, from the zones alone
+			const spots = new Map<string, { n: PNode; d: number } | null>();
+			for (const g of groups) for (const iv of g.items) spots.set(groups.indexOf(g) + ':' + iv.v, halfAt0(g, iv.v));
+			const halfAt = (g: Grp, v: number) => spots.get(groups.indexOf(g) + ':' + v) ?? null;
+			const done = new Set<Iv>();
+			let nL = 0;
+			for (const g of groups) {
+				if (!hasZone(g)) continue;
+				for (const iv of g.items) {
+					const ha = halfAt(g, iv.v);
+					if (!ha) continue;
+					const P0 = pointAt(ha.n.pts, ha.d).p,
+						hU = g.end < 0 ? laneH : laneH + Math.PI,
+						back = hU + Math.PI;
+					commit(() => {
+						family(ha.n);
+						if (!done.has(iv)) {
+							done.add(iv);
+							const other = g.end < 0 ? iv.hi : iv.lo;
+							let L = reach(P0, dir(hU));
+							const ho = other && hasZone(other) ? halfAt(other, iv.v) : null;
+							// to the far zone's centre line, where it can spin
+							if (ho) L = Math.min(L, Math.abs(uOf(pointAt(ho.n.pts, ho.d).p) - uOf(P0)));
+							if (L > 0.5) child({ kind: 'lane', pts: [P0, add(P0, mul(dir(hU), L))], parent: ha.n, attachD: ha.d, entry: 'spin', h0: hU, label: `Lane ${++nL}` });
+						}
+						const Lb = reach(P0, dir(back));
+						if (Lb > s + hw + 0.3) child({ kind: 'lane', pts: [P0, add(P0, mul(dir(back), Lb))], parent: ha.n, attachD: ha.d, entry: 'spin', h0: back, label: STUB });
+						endFamily();
+					});
+				}
+			}
+		}
+		// lanes off every zone (and passes along it instead of short stubs behind it); two-step does
+		// this only where a zone couldn't be widened to spin on (curves too wide for the room there)
 		for (const g of groups)
 			for (const h of g.halves ?? [])
-				commit(() => {
-					bands(h.n);
-					lanes(h.n);
-				});
-		added += nZ;
+				if (!twoStep || !nodes.some((o) => o.parent === h.n && o.kind === 'side'))
+					commit(() => {
+						bands(h.n);
+						lanes(h.n);
+					});
 	}
 
 	// ----- plan: hub pad, then greedily add whatever reaches the most unplowed ground -----
@@ -1231,7 +1312,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const rootStep = laneLike ? 180 : P.mode === 'spin' ? 10 : 7.5;
 	const rot = laneLike ? (P.laneDir ?? laneAngle(A, s)) + Math.PI / 2 : P.rotation;
 	let added = 0;
-	if (P.mode === 'zones' && hubD >= 0) zonesSkeleton(rot - Math.PI / 2);
+	if ((P.mode === 'zones' || twoStep) && hubD >= 0) zonesSkeleton(rot - Math.PI / 2);
 	else if (P.mode === 'lanes' && hubD >= 0) {
 		// a corridor straight across through the turning pad, lanes off it both ways...
 		for (const deg of [0, 180]) {
@@ -2276,9 +2357,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	function simulate(from: number) {
 		for (let idx = from; idx < seq.length; idx++) {
 			const st = seq[idx];
-			if (st.kind !== 'plow') continue;
+			// two-step: the blower runs while crossing cleared ground too, picking up what was thrown there
+			const blowing = twoStep && st.kind === 'transit';
+			if (st.kind !== 'plow' && !blowing) continue;
 			st.idx = idx;
-			if (!st.second) replowD += polyLen(st.pts) - freshLen(st.pts);
+			if (blowing) st.blow = true;
+			else if (!st.second) replowD += polyLen(st.pts) - freshLen(st.pts);
 			stamp(G, st.pts, hw, idx, false);
 			const marks: ThrowMark[] = [];
 			let along = 0,
@@ -2417,10 +2501,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					const b = nd.kind === 'lane' && nd.pts.length === 2 ? nd.pts[1] : a;
 					return Math.min(len(sub(a, pose.p)), len(sub(b, pose.p)));
 				};
-				pick = ok.filter((nd) => dOf.get(nd)! >= top - 2.5).reduce((x, y) => (near(y) < near(x) ? y : x));
+				// two-step: once the spin zones are cleared, simply the nearest lane next, either way round
+				const spread = twoStep && top < 1e9 ? Infinity : 2.5;
+				// and a stub behind a zone only while it's right there, so the lanes go back and forth
+				const cost = (nd: PNode) => {
+					const d = near(nd);
+					return twoStep && nd.label === STUB && d > 0.3 ? d + 1 : d;
+				};
+				pick = ok.filter((nd) => dOf.get(nd)! >= top - spread).reduce((x, y) => (cost(y) < cost(x) ? y : x));
 			}
 			left0.splice(left0.indexOf(pick), 1);
+			const n0 = raw.length;
 			pass(pick, false);
+			if (twoStep && dOf.get(pick)! >= 1e9) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].part1 = true;
 		}
 	} else for (const nd of order) pass(nd, false);
 	runLaps();

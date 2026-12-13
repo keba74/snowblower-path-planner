@@ -19,7 +19,7 @@ export interface MapHandlers {
 	draftClosed(): void;
 }
 
-const C = { plow: '#ff7a1a', rev: '#b48cff', tr: '#e6eef2', bad: '#ff3b4e', ok: '#3ddc97', ice: '#bfe6ff' };
+const C = { plow: '#ff7a1a', zone: '#4fc3ff', rev: '#b48cff', tr: '#e6eef2', bad: '#ff3b4e', ok: '#3ddc97', ice: '#bfe6ff' };
 
 export class MapView {
 	map: Leaflet.Map;
@@ -218,7 +218,7 @@ export class MapView {
 		const ll = (pts: Pt[]) => pts.map(F.toLL);
 		for (const st of r.steps) {
 			if (st.kind === 'plow')
-				L.polyline(ll(st.pts), { color: st.warn ? C.bad : C.plow, weight: 5, opacity: 0.9 })
+				L.polyline(ll(st.pts), { color: st.warn ? C.bad : st.part1 ? C.zone : C.plow, weight: 5, opacity: 0.9 })
 					.bindTooltip(st.label + (st.chute ? `, chute ${st.chute}` : ''))
 					.addTo(this.gPath);
 			else if (st.kind === 'transit') L.polyline(ll(st.pts), { color: C.tr, weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);

@@ -207,7 +207,8 @@
 			throwDist: p.throwDist * FT,
 			extra: p.extra,
 			spinFallback: p.spinFallback,
-			edgeLaps: p.edgeLaps ?? 0
+			edgeLaps: p.edgeLaps ?? 0,
+			zoneAccess: p.zoneAccess ?? 'lane'
 		};
 	}
 	function clearPlan() {
@@ -233,7 +234,8 @@
 		{ k: 'curves', label: 'Gentle curves' },
 		{ k: 'spin', label: 'Spin corridors' },
 		{ k: 'lanes', label: 'Straight lanes' },
-		{ k: 'zones', label: 'Spin zones' }
+		{ k: 'zones', label: 'Spin zones' },
+		{ k: 'twostep', label: 'Two-step' }
 	];
 	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -807,12 +809,24 @@
 			<button role="radio" aria-checked={p.mode === 'zones'} class:on={p.mode === 'zones'} onclick={() => setParam('mode', 'zones')}>
 				<b>Spin zones</b><span>A cleared spin zone at each end of the lanes, carved where it arrives and stretched along the lane ends, so lanes turn at both ends.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'twostep'} class:on={p.mode === 'twostep'} onclick={() => setParam('mode', 'twostep')}>
+				<b>Two-step (spin zones first)</b><span>Part 1 clears a spin zone at each end of the lanes. Part 2 runs one lane per line from zone to zone, back and forth, taking whichever lane is nearest next. The blower keeps running when it crosses cleared ground.</span>
+			</button>
 		</div>
-		<p class="hint">{p.mode === 'lanes' || p.mode === 'zones' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		<p class="hint">{p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{#if p.mode === 'curves'}
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
 			>
+		{/if}
+		{#if p.mode === 'twostep'}
+			<div class="sl">
+				<label for="s_zoneAccess">Drive out to each spin zone</label>
+				<select id="s_zoneAccess" value={p.zoneAccess} onchange={(e) => setParam('zoneAccess', (e.currentTarget as HTMLSelectElement).value)}>
+					<option value="lane">Along one of the lanes (recommended)</option>
+					<option value="own">On its own straight drive</option>
+				</select>
+			</div>
 		{/if}
 		{#each sliders.filter((s) => !s.modes || s.modes.includes(p.mode)) as s (s.k)}
 			<div class="sl">
