@@ -2516,15 +2516,21 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				// Snow on the way: if getting to that pass is a long drive and a lane starting right here
 				// heads toward it and ends where it can legally spin, plow that lane on the way instead of
 				// driving over cleared ground.
-				if (near(pick) > 3) {
+				// (only where it has room to spin right here, so it doesn't back out of a spot it just made)
+				const roomHere = (() => {
+					for (let e = 0; e <= 3; e += 0.2) if (spinIn(add(pose.p, mul(dir(pose.h), -e)))) return true;
+					return false;
+				})();
+				if (roomHere && near(pick) > 3) {
 					const ends = (nd: PNode): [Pt, Pt] => [nd.parent ? pointAt(nd.parent.pts, nd.attachD).p : nd.pts[0], nd.kind === 'lane' && nd.pts.length === 2 ? nd.pts[1] : nd.pts[nd.pts.length - 1]];
 					const [ta, tb] = ends(pick),
-						T = len(sub(ta, pose.p)) < len(sub(tb, pose.p)) ? ta : tb,
+						// a straight lane can be plowed from either end; anything else starts where it branches off
+						T = pick.kind === 'lane' && pick.pts.length === 2 && len(sub(tb, pose.p)) < len(sub(ta, pose.p)) ? tb : ta,
 						dT = len(sub(T, pose.p));
 					let way: PNode | null = null,
 						wayD = Infinity;
 					for (const nd of ok) {
-						if (nd === pick || nd.kind !== 'lane' || nd.pts.length !== 2 || near(nd) > 1.5) continue;
+						if (nd === pick || nd.kind !== 'lane' || nd.pts.length !== 2 || near(nd) > 1.5 || !freshRange(nd.pts)) continue;
 						const [a, b] = ends(nd),
 							far = len(sub(a, pose.p)) > len(sub(b, pose.p)) ? a : b,
 							dF = len(sub(far, T));
@@ -2535,6 +2541,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						// and it really heads that way, not off to the side
 						const toT = sub(T, pose.p),
 							along = (u[0] * toT[0] + u[1] * toT[1]) / Math.max(1e-9, dT);
+						// heading toward it, or at least ending no farther from it than here: plowing a lane
+						// forward from a spot it can turn on beats backing out over cleared ground
 						if (spinEnd && along > 0.85 && dF < dT - 2 && dF < wayD) {
 							way = nd;
 							wayD = dF;
