@@ -13,7 +13,8 @@
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
 import { splitParts, laneSegs, growPart } from './cells';
 export type Pt = [number, number];
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal';
+/** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners';
 
 export interface Area {
 	outer: Pt[];

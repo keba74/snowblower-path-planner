@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import 'leaflet/dist/leaflet.css';
-	import { FT, IN, DEFAULTS, pivotBack, polyLen, inside, type Pt, type Step } from '../lib/planner';
+	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
+	import { corridorPlan } from '../lib/cells';
+	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
 	import { SnowFx, type Throw, type PlowSeg } from '../lib/snowfx';
@@ -241,6 +243,7 @@
 		{ k: 'twostep', label: 'Two-step' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
+	let preview = $state.raw<{ name: string; parts: number; corridors: number; zones: number }[]>([]);
 	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
 	function scheduleCompare(f: LocalFrame, areas: AreaState[], main: RunResult) {
@@ -277,6 +280,20 @@
 		const all: LL[] = [...areas.flatMap((a) => a.outer), ...(S.dock ? [S.dock] : [])] as LL[];
 		const f = new LocalFrame(all);
 		frame = f;
+		if (p.mode === 'corners') {
+			// preview only: where the parts, spin corridors and corner spin zones go
+			const hw = DEFAULTS.width / 2,
+				sp = DEFAULTS.width - p.overlap * IN;
+			const inRun = areas.filter((a) => runIds.includes(a.id));
+			const plans = inRun.map((a) => corridorPlan(inset(shapeRings(a.outer.map(f.toXY), a.holes.map((h) => h.map(f.toXY))), p.margin * IN), sp, hw, 2 * hw + 2 * sp, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid)));
+			preview = plans.map((c, i) => ({ name: inRun[i].name, parts: c.parts.length, corridors: c.corridors.length, zones: c.zones.length }));
+			mv?.drawPreview(plans, f, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid));
+			mv?.drawBot(null, 0, null, 0, 0, 0);
+			fx?.set([], null);
+			fx?.draw(0, 1);
+			return;
+		}
+		preview = [];
 		let r: RunResult;
 		try {
 			r = runMode(f, areas, p.mode);
@@ -846,8 +863,16 @@
 			<button role="radio" aria-checked={p.mode === 'ideal'} class:on={p.mode === 'ideal'} onclick={() => setParam('mode', 'ideal')}>
 				<b>Ideal (reference)</b><span>Plain back-and-forth lanes like Yarbo's own planner, spinning 90° and backing up a little anywhere, as if it never got stuck. The other patterns are measured against it. Spins on snow are orange.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'corners'} class:on={p.mode === 'corners'} onclick={() => setParam('mode', 'corners')}>
+				<b>Fewest spin zones (preview)</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Shows only the parts, corridors (red) and spin zones (yellow) for now, no paths.</span>
+			</button>
 		</div>
+		{#if p.mode === 'corners'}
+			<p class="hint">Preview only: no paths yet. Dashed outlines are the parts, the arrow is the lane direction, red bands are the spin corridors and yellow circles are the corner spin zones they start from.</p>
+			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
+		{:else}
 		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		{/if}
 		{#if p.mode === 'curves'}
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label

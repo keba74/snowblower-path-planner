@@ -2,6 +2,7 @@ import type * as Leaflet from 'leaflet';
 import type { LL, LocalFrame } from './geo';
 import type { Grid, Pt, Step } from './planner';
 import { CORE, pivotBack } from './planner';
+import type { CorridorPlan } from './cells';
 import type { SiteState } from './store';
 
 export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | null;
@@ -252,6 +253,34 @@ export class MapView {
 				L.polyline(ll(st.pts), { color: C.rev, weight: 1.5, dashArray: '3 7', opacity: 0.95, interactive: false }).addTo(this.gPath);
 			}
 		if (showThrow) this.gThrow.addTo(this.map);
+	}
+
+	/** Fewest spin zones preview: the parts, the spin corridors across their ends, and the corner spin zones. */
+	drawPreview(plans: CorridorPlan[], F: LocalFrame, spinR: number) {
+		const { L } = this;
+		this.drawPlan(null, null, false, false);
+		const ll = (r: Pt[]) => r.map(F.toLL);
+		for (const cp of plans) {
+			cp.parts.forEach((pt, i) => {
+				for (const r of pt.rings)
+					L.polygon(ll(r), { color: '#fff', weight: 1.5, dashArray: '5 5', fillColor: ['#3ddc97', '#4fc3ff', '#ffd166', '#c792ea'][i % 4], fillOpacity: 0.15, interactive: false }).addTo(this.gPath);
+				// the lane direction, as an arrow through the middle
+				const pts = pt.rings.flat(),
+					c: Pt = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length],
+					u: Pt = [Math.cos(pt.th), Math.sin(pt.th)];
+				const a: Pt = [c[0] - u[0] * 1.5, c[1] - u[1] * 1.5],
+					b: Pt = [c[0] + u[0] * 1.5, c[1] + u[1] * 1.5];
+				L.polyline(ll([a, b]), { color: '#fff', weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
+				for (const e of [a, b]) {
+					const d = e === b ? 1 : -1;
+					L.polyline(ll([[e[0] - d * u[0] * 0.5 - u[1] * 0.35, e[1] - d * u[1] * 0.5 + u[0] * 0.35], e, [e[0] - d * u[0] * 0.5 + u[1] * 0.35, e[1] - d * u[1] * 0.5 - u[0] * 0.35]]), { color: '#fff', weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
+				}
+			});
+			for (const c of cp.corridors)
+				for (const r of c.rings) L.polygon(ll(r), { color: '#ff3b4e', weight: 1, fillColor: '#ff3b4e', fillOpacity: 0.55 }).bindTooltip('Spin corridor: cleared first, forward only, from the spin zones at its ends').addTo(this.gZone);
+			for (const z of cp.zones)
+				L.circle(F.toLL(z), { radius: spinR, color: '#ffd166', weight: 2, fillOpacity: 0.1 }).bindTooltip('Corner spin zone: carved first, then the corridor grows from it').addTo(this.gZone);
+		}
 	}
 
 	/** showLines: the passes and drives; showZones: where it clears room to spin, and its spins */

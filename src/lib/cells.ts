@@ -1,6 +1,6 @@
 // Splitting an area into parts, each plowed back and forth in its own lane direction, the way
 // Yarbo's own "Parallel" planner does: a part gets its own direction where that saves enough turns.
-import { intersectD, inflatePathsD, simplifyPathsD, FillRule, JoinType, EndType, type PathsD } from 'clipper2-ts';
+import { intersectD, unionD, inflatePathsD, simplifyPathsD, FillRule, JoinType, EndType, type PathsD } from 'clipper2-ts';
 import { signedArea } from './laps';
 
 type Pt = [number, number];
@@ -147,4 +147,248 @@ export function splitParts(rings0: Pt[][], s: number, hw: number, turn: number, 
 export function growPart(rings: Pt[][], by: number, within: Pt[][]): Pt[][] {
 	const g = inflatePathsD(toD(rings), by, JoinType.Miter, EndType.Polygon, 2, 4);
 	return fromD(intersectD(g, toD(within), FillRule.EvenOdd, 4));
+}
+
+// ---------- fewest spin zones: near-rectangles with a spin corridor across each end ----------
+
+/** The smallest rectangle round the rings: its long side's angle, length, width and area. */
+export function minRect(rings: Pt[][]) {
+	let best = { th: 0, L: 0, W: 0, A: Infinity, u0: 0, u1: 0, v0: 0, v1: 0 };
+	for (let deg = 0; deg < 180; deg += 1) {
+		const t = (deg * Math.PI) / 180,
+			c = Math.cos(t),
+			s = Math.sin(t);
+		let u0 = Infinity,
+			u1 = -Infinity,
+			v0 = Infinity,
+			v1 = -Infinity;
+		for (const r of rings)
+			for (const [x, y] of r) {
+				const u = x * c + y * s,
+					v = -x * s + y * c;
+				u0 = Math.min(u0, u);
+				u1 = Math.max(u1, u);
+				v0 = Math.min(v0, v);
+				v1 = Math.max(v1, v);
+			}
+		const A = (u1 - u0) * (v1 - v0);
+		if (A < best.A - 1e-9) {
+			const long = u1 - u0 >= v1 - v0;
+			best = long ? { th: t, L: u1 - u0, W: v1 - v0, A, u0, u1, v0, v1 } : { th: t + Math.PI / 2, L: v1 - v0, W: u1 - u0, A, u0: v0, u1: v1, v0: -u1, v1: -u0 };
+		}
+	}
+	return best;
+}
+
+/**
+ * Split into as few near-rectangles as it takes: a straight cut is kept where it leaves much less
+ * ground outside the parts' rectangles (the slanted and notched bits that make for short lanes).
+ */
+export function rectParts(rings0: Pt[][], depth = 3, minArea = 6, fill = 0.86): Part[] {
+	const rings = fromD(simplifyPathsD(toD(rings0), 0.05, true));
+	const A = area(rings),
+		mr = minRect(rings);
+	const leaf = [{ rings, th: mr.th }];
+	if (depth <= 0 || A < 2 * minArea || A / mr.A >= fill) return leaf;
+	const waste0 = mr.A - A;
+	let lo = [Infinity, Infinity],
+		hi = [-Infinity, -Infinity];
+	for (const r of rings)
+		for (const p of r) {
+			lo = [Math.min(lo[0], p[0]), Math.min(lo[1], p[1])];
+			hi = [Math.max(hi[0], p[0]), Math.max(hi[1], p[1])];
+		}
+	const ctr: Pt = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2],
+		R = Math.hypot(hi[0] - lo[0], hi[1] - lo[1]) / 2;
+	let best: { w: number; a: Pt[][]; b: Pt[][] } | null = null;
+	// cuts along and across the whole's rectangle, and every 15°
+	const angs = new Set<number>([mr.th, mr.th + Math.PI / 2]);
+	for (let deg = 0; deg < 180; deg += 15) angs.add((deg * Math.PI) / 180);
+	for (const t of angs) {
+		const d: Pt = [Math.cos(t), Math.sin(t)],
+			n: Pt = [-d[1], d[0]];
+		for (let off = -R; off <= R; off += 0.5) {
+			const p0: Pt = [ctr[0] + n[0] * off, ctr[1] + n[1] * off];
+			const a = halfPlane(rings, p0, d, 1),
+				b = halfPlane(rings, p0, d, -1);
+			const Aa = area(a),
+				Ab = area(b);
+			if (Aa < minArea || Ab < minArea) continue;
+			// waste outside the rectangles, plus a little per part so it doesn't split for nothing
+			const w = minRect(a).A - Aa + minRect(b).A - Ab + 0.03 * A;
+			if (!best || w < best.w) best = { w, a, b };
+		}
+	}
+	if (!best || best.w > 0.6 * waste0) return leaf;
+	return [...rectParts(best.a, depth - 1, minArea, fill), ...rectParts(best.b, depth - 1, minArea, fill)];
+}
+
+export interface CorridorPlan {
+	/** lane direction for the whole area */
+	th: number;
+	/** parts: runs of neighbouring lanes whose ends line up, so each end can have one straight-ish corridor */
+	parts: Part[];
+	/** spin corridors: a band across each end of every part, joined where parts line up */
+	corridors: { rings: Pt[][]; th: number }[];
+	/** where the corner spin zones go: the middle of the tracks for a full spin */
+	zones: Pt[];
+}
+
+const rectOf = (a: Pt, b: Pt, half: number): Pt[] => {
+	const L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1,
+		n: Pt = [(-(b[1] - a[1]) / L) * half, ((b[0] - a[0]) / L) * half];
+	const r: Pt[] = [
+		[a[0] + n[0], a[1] + n[1]],
+		[b[0] + n[0], b[1] + n[1]],
+		[b[0] - n[0], b[1] - n[1]],
+		[a[0] - n[0], a[1] - n[1]]
+	];
+	return signedArea(r) < 0 ? r.reverse() : r;
+};
+const unionAll = (polys: Pt[][], clip: Pt[][]) => fromD(intersectD(unionD(toD(polys), [], FillRule.NonZero, 4), toD(clip), FillRule.EvenOdd, 4));
+
+/**
+ * The fewest spin zones to reach every part. The lanes all run one way; neighbouring lanes whose
+ * ends line up (within `jump`) make a part, so a part is a near-rectangle (or a slanted one) with a
+ * spin corridor `wc` deep across each end. Corridors of neighbouring parts that meet on the same
+ * line are joined. Each corridor is carved forward only from a spin zone at each of its ends, `rz`
+ * in from them.
+ */
+export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, rz: number, jump = 1.5, bend = 2.5, minLanes = 4): CorridorPlan {
+	const build = (th: number) => {
+		const u: Pt = [Math.cos(th), Math.sin(th)];
+		const proj = (p: Pt) => p[0] * u[0] + p[1] * u[1];
+		type Seg = { a: Pt; b: Pt; ua: number; ub: number; edge?: boolean };
+		type Run = { segs: Seg[] };
+		const nn: Pt = [-u[1], u[0]];
+		const vOf = (g: Seg) => ((g.a[0] + g.b[0]) / 2) * nn[0] + ((g.a[1] + g.b[1]) / 2) * nn[1];
+		// points (v, w) within `bend` of their best straight line
+		const straight = (pv: number[][]) => {
+			const k = pv.length;
+			if (k < 3) return true;
+			let sx = 0,
+				sy = 0,
+				sxx = 0,
+				sxy = 0;
+			for (const [x, y] of pv) {
+				sx += x;
+				sy += y;
+				sxx += x * x;
+				sxy += x * y;
+			}
+			const den = k * sxx - sx * sx,
+				m = Math.abs(den) < 1e-9 ? 0 : (k * sxy - sx * sy) / den,
+				c = (sy - m * sx) / k;
+			return pv.every(([x, y]) => Math.abs(y - (m * x + c)) <= bend);
+		};
+		const runs: Run[] = [];
+		let open: Run[] = [];
+		for (const line of laneSegs(rings, th, s, hw, 0.3)) {
+			const next: Run[] = [];
+			for (const [a, b] of line) {
+				const sg: Seg = { a, b, ua: proj(a), ub: proj(b) };
+				// carry on the part whose last lane this one overlaps with both ends close
+				const r = open.find((x) => {
+					const l = x.segs[x.segs.length - 1];
+					if (next.includes(x) || Math.abs(l.ua - sg.ua) > jump || Math.abs(l.ub - sg.ub) > jump || Math.min(l.ub, sg.ub) - Math.max(l.ua, sg.ua) <= 0.3) return false;
+					// and both ends still on about a straight line, so each end gets one straight corridor
+					const all = [...x.segs, sg];
+					return straight(all.map((g) => [vOf(g), g.ua])) && straight(all.map((g) => [vOf(g), g.ub]));
+				});
+				if (r) {
+					r.segs.push(sg);
+					next.push(r);
+				} else {
+					const nr = { segs: [sg] };
+					runs.push(nr);
+					next.push(nr);
+				}
+			}
+			open = next;
+		}
+		// a run of a few lanes along an edge joins the part next to it, rather than getting
+		// corridors of its own
+		const big = runs.filter((r) => r.segs.length > minLanes);
+		if (big.length)
+			for (const r of runs) {
+				if (r.segs.length > minLanes) continue;
+				const v = vOf(r.segs[0]),
+					mid = (r.segs[0].ua + r.segs[0].ub) / 2;
+				const host = big.reduce((x, y) => {
+					const d = (q: Run) => Math.min(...q.segs.map((g) => Math.abs(vOf(g) - v) + 0.2 * Math.abs((g.ua + g.ub) / 2 - mid)));
+					return d(y) < d(x) ? y : x;
+				});
+				host.segs.push(...r.segs.map((g) => ({ ...g, edge: true })));
+			}
+		return { th, runs: big.length ? big : runs };
+	};
+	// the lane direction with the fewest parts, then the fewest lanes
+	let best: ReturnType<typeof build> | null = null,
+		bestC = Infinity;
+	for (let deg = 0; deg < 180; deg += 3) {
+		const b = build((deg * Math.PI) / 180),
+			n = b.runs.reduce((k, r) => k + r.segs.length, 0),
+			// every lane costs a turn-around and its share of two corridors, every part its corner zones
+			c = b.runs.length * 12 + n * 6;
+		if (c < bestC) {
+			bestC = c;
+			best = b;
+		}
+	}
+	const { th, runs } = best!;
+	const u: Pt = [Math.cos(th), Math.sin(th)];
+	const half = s / 2 + 0.02;
+	const parts: Part[] = runs.map((r) => ({ rings: unionAll(r.segs.map((g) => rectOf(g.a, g.b, half)), rings), th }));
+	// a corridor across each end: each lane's first and last wc
+	type Band = { polys: Pt[][]; ends: Pt[]; lo: number; hi: number; runs: Set<number> };
+	const bands: Band[] = [];
+	for (const [ri, r] of runs.entries())
+		for (const end of [0, 1]) {
+			const polys: Pt[][] = [],
+				ends: Pt[] = [];
+			for (const g of r.segs) {
+				const L = g.ub - g.ua,
+					w = Math.min(wc, L / 2);
+				const p = end ? g.b : g.a,
+					q: Pt = end ? [g.b[0] - u[0] * w, g.b[1] - u[1] * w] : [g.a[0] + u[0] * w, g.a[1] + u[1] * w];
+				polys.push(rectOf(p, q, half));
+				ends.push(end ? [g.b[0] - u[0] * (w / 2), g.b[1] - u[1] * (w / 2)] : [g.a[0] + u[0] * (w / 2), g.a[1] + u[1] * (w / 2)]);
+			}
+			const proj = (p: Pt) => p[0] * u[0] + p[1] * u[1];
+			const us = r.segs.map((g) => (end ? g.ub : g.ua));
+			bands.push({ polys, ends, lo: Math.min(...us), hi: Math.max(...us), runs: new Set([ri]) });
+			void proj;
+		}
+	// join bands that touch and sit on about the same line
+	const n: Pt = [-u[1], u[0]];
+	const along = (p: Pt) => p[0] * n[0] + p[1] * n[1];
+	const groups: Band[] = [];
+	for (const b of bands) {
+		const g = groups.find((x) => ![...b.runs].some((ri) => x.runs.has(ri)) && x.ends.some((e) => b.ends.some((f) => Math.abs(along(e) - along(f)) <= s * 1.5 && Math.abs(e[0] * u[0] + e[1] * u[1] - (f[0] * u[0] + f[1] * u[1])) <= wc)));
+		if (g) {
+			g.polys.push(...b.polys);
+			g.ends.push(...b.ends);
+			g.lo = Math.min(g.lo, b.lo);
+			g.hi = Math.max(g.hi, b.hi);
+			for (const ri of b.runs) g.runs.add(ri);
+		} else groups.push({ polys: [...b.polys], ends: [...b.ends], lo: b.lo, hi: b.hi, runs: new Set(b.runs) });
+	}
+	const corridors = groups.map((g) => ({ rings: unionAll(g.polys, rings), th }));
+	// a spin zone near each end of a corridor, on its middle line, as far out as a full spin fits
+	const zones: Pt[] = [];
+	for (const g of groups) {
+		const es = g.ends.slice().sort((a, b) => along(a) - along(b));
+		const first = es[0],
+			last = es[es.length - 1];
+		const span = along(last) - along(first) + 2 * hw;
+		const inward = (p: Pt, sg: number): Pt => {
+			const want = rz - hw; // from the lane's middle to where the circle clears the corridor's end
+			// the nearest corridor middle point that far in
+			const tgt = along(p) + sg * want;
+			return es.reduce((x, y) => (Math.abs(along(y) - tgt) < Math.abs(along(x) - tgt) ? y : x));
+		};
+		if (span <= 2 * rz + 0.2) zones.push(es[Math.floor(es.length / 2)]);
+		else zones.push(inward(first, 1), inward(last, -1));
+	}
+	return { th, parts, corridors, zones };
 }
