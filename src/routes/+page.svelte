@@ -870,7 +870,7 @@
 			</button>
 		</div>
 		{#if p.mode === 'corners'}
-			<p class="hint">Green is plowed first, forward only, to make room: the outer lanes of each part (they link its corridors and clear the corner spin zones) and three passes along each spin corridor. Red are the lanes then plowed between the corridors. Where a corridor can't be reached, the lanes run on through it to the edge and back out. Green shows with the spin zones checkbox, red with the plow lines.</p>
+			<p class="hint">Green is plowed first, forward only, to make room: the outer lanes of each part (they link its corridors and clear the corner spin zones) and three passes along each spin corridor. All the green comes first; a lane it has to plow early to get to a spin zone counts as green too. Red are the lanes then plowed between the corridors. Where a corridor can't be reached, the lanes run on through it to the edge and back out. Green shows with the spin zones checkbox, red with the plow lines.</p>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
 		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>

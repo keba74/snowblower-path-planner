@@ -3252,6 +3252,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		let stuck = 0,
 			fellBack = false;
+		const laneSteps: Step[] = [];
 		for (;;) {
 		while (todo.length) {
 			syncPose();
@@ -3306,7 +3307,20 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const n0 = raw.length;
 			hopDrives.push(pick.plan.pts);
 			const plowed = plowFresh(pick.plan.pts, pick.x.label, false, false, false);
-			for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = pick.x.tint;
+			const mine: Step[] = [];
+			for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') {
+				raw[i].tint = pick.x.tint;
+				mine.push(raw[i]);
+			}
+			// a lane plowed before a spin zone or corridor that comes after it was needed to open the
+			// way there, so it is part of making them: it counts with the green
+			if (pick.x.stage === 0) {
+				for (const st of laneSteps) {
+					st.tint = 'green';
+					st.label += ', plowed early to reach a spin zone';
+				}
+				laneSteps.length = 0;
+			} else laneSteps.push(...mine);
 			lastPlow = plowed ? slice(pick.plan.pts, 0, plowed.d1) : null;
 			syncPose();
 		}
