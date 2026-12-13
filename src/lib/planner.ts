@@ -37,6 +37,8 @@ export interface PlanOptions {
 	skipThrow?: boolean;
 	/** Curves mode: when no curve fits, widen a spine or rib into a spin corridor to reach what's left. */
 	spinFallback: boolean;
+	/** Gentle curves: let branches leave at up to 90°, whatever the branch angle setting */
+	allow90?: boolean;
 	/** Straight lanes: lane direction to use (otherwise both of the best direction and the one across it are tried). */
 	laneDir?: number;
 	/** set on the retries with a smaller curve radius in a small area */
@@ -84,8 +86,8 @@ export interface Step {
 	second?: boolean;
 	/** a drive over cleared ground with the blower running */
 	blow?: boolean;
-	/** two-step: part 1, clearing the spin zones */
-	part1?: boolean;
+	/** a pass that clears room to spin: a spin zone, corridor, turning strip or turning pad */
+	zone?: boolean;
 }
 
 export interface Grid {
@@ -1397,6 +1399,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 	}
 	let minGainNow = minGain;
+	/** the branch angle setting is the steepest a branch may leave at */
+	const maxRib = P.allow90 ? Math.PI / 2 : P.ribAngle;
 	for (let it = 0; it < P.extra; it++) {
 		const cands: { key: string; b: () => void }[] = [];
 		for (let deg = 0; deg < 360; deg += rootStep) {
@@ -1414,8 +1418,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					if (!trial) roots.push(c);
 					if (corr) corridor(c);
 					else {
-						ribs(c, 1, P.ribAngle);
-						ribs(c, -1, P.ribAngle);
+						ribs(c, 1, maxRib);
+						ribs(c, -1, maxRib);
 					}
 				}
 			});
@@ -1426,7 +1430,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (strict) minGainNow = Math.max(minGain, 1 / (cell * cell)); // only for pockets of 1 m² or more
 		} else {
 			// gentle turns need shorter arcs, so they still fit where a wide curve would leave the area
-			const angs = [...new Set([10, 20, 30, 60, 90].map((d) => (d * Math.PI) / 180).concat(P.ribAngle))];
+			// any angle up to the steepest allowed
+			const angs = [...new Set([10, 20, 30, 45, 60, 75, 90].map((d) => (d * Math.PI) / 180).filter((a) => a <= maxRib + 1e-6).concat(maxRib))];
 			for (const nd of nodes) {
 				if (!(nd.kind === 'spine' || nd.kind === 'rib') || nd.len - nd.straightFrom < 1.5) continue;
 				for (const side of [1, -1])
@@ -1602,6 +1607,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (nd.parent && nd.entry === 'spin') pivot(pa!.p, nd.h0, 'Spin on the cleared corridor');
 		raw.push({ kind: 'plow', pts: nd.pts, label: (second ? 'Second pass: ' : '') + nd.label, warn: nd.warn, second });
 		stampE(nd.pts);
+		if (!lanesMode) {
+			// stay at the end: the next pass decides how far it has to back up
+			curNode = nd;
+			curD = nd.len;
+			return;
+		}
 		move('reverse', nd.pts.slice().reverse(), `Back up along ${nd.label.toLowerCase()}`);
 		if (pa && nd.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
 	}
@@ -2513,9 +2524,40 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			left0.splice(left0.indexOf(pick), 1);
 			const n0 = raw.length;
 			pass(pick, false);
-			if (twoStep && dOf.get(pick)! >= 1e9) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].part1 = true;
+			if (dOf.get(pick)! >= 1e9 || pick.kind === 'pad') for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].zone = true;
 		}
-	} else for (const nd of order) pass(nd, false);
+	} else {
+		// Among passes about as far from a throw line as the farthest one left, take the one the
+		// machine gets to with the least driving along plowed passes, so it backs up only as far as
+		// it needs to before branching off again.
+		const left1 = order.slice();
+		const treeDist = (nd: PNode) => {
+			const a = chain(curNode),
+				b = chain(nd.parent);
+			let c = 0;
+			while (c < a.length && c < b.length && a[c] === b[c]) c++;
+			let d = 0;
+			for (let i = a.length - 1; i >= c; i--) d += i === a.length - 1 ? curD : a[i + 1].attachD;
+			if (c > 0) {
+				const from = c === a.length ? curD : a[c].attachD,
+					to = c === b.length ? nd.attachD : b[c].attachD;
+				d += Math.abs(to - from);
+			}
+			for (let i = c; i < b.length; i++) d += i === b.length - 1 ? nd.attachD : b[i + 1].attachD;
+			return d;
+		};
+		while (left1.length) {
+			const ok = left1.filter((nd) => (deps.get(nd) ?? []).every((x) => !left1.includes(x)));
+			if (!ok.length) {
+				pass(left1.shift()!, false);
+				continue;
+			}
+			const top = Math.max(...ok.map((nd) => dOf.get(nd)!));
+			const pick = ok.filter((nd) => dOf.get(nd)! >= top - 2.5).reduce((x, y) => (treeDist(y) < treeDist(x) ? y : x));
+			left1.splice(left1.indexOf(pick), 1);
+			pass(pick, false);
+		}
+	}
 	runLaps();
 	goHome();
 	if (dock) move('reverse', [entry, dock], 'Back up to the dock');

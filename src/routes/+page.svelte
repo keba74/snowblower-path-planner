@@ -16,6 +16,8 @@
 	let hint = $state('Pick “New area”, then tap the corners of the area on the map.');
 	let showCov = $state(true);
 	let showThrow = $state(false);
+	let showLines = $state(true);
+	let showZones = $state(true);
 	let sites = $state<SavedSite[]>([]);
 	let siteName = $state('');
 	let io = $state('');
@@ -50,7 +52,7 @@
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
-		{ k: 'ribAngle', label: 'Branch angle off a spine', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Smaller = gentler branching, longer drives.' },
+		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
 		{ k: 'margin', label: 'Stop short of edges by', unit: 'in', min: 0, max: 24, step: 1 },
@@ -207,6 +209,7 @@
 			throwDist: p.throwDist * FT,
 			extra: p.extra,
 			spinFallback: p.spinFallback,
+			allow90: p.allow90 ?? false,
 			edgeLaps: p.edgeLaps ?? 0,
 			zoneAccess: p.zoneAccess ?? 'lane'
 		};
@@ -383,7 +386,7 @@
 			return;
 		}
 		const watching = playing || tPos > 1e-3;
-		mv?.layers(showCov, showThrow, !watching);
+		mv?.layers(showCov, showThrow, !watching, showLines, showZones);
 		if (fx) {
 			fx.cover = watching;
 			fx.enabled = showSnow;
@@ -693,7 +696,7 @@
 	});
 
 	$effect(() => {
-		mv?.layers(showCov, showThrow, !(playing || tPos > 1e-3));
+		mv?.layers(showCov, showThrow, !(playing || tPos > 1e-3), showLines, showZones);
 	});
 	$effect(() => {
 		// the map needs to know when the panel changes its size
@@ -818,6 +821,9 @@
 			<label class="check"
 				><input type="checkbox" checked={p.spinFallback} onchange={(e) => setParam('spinFallback', (e.currentTarget as HTMLInputElement).checked)} /> Where no curve fits, widen a spine into a spin corridor</label
 			>
+			<label class="check"
+				><input type="checkbox" checked={p.allow90} onchange={(e) => setParam('allow90', (e.currentTarget as HTMLInputElement).checked)} /> Allow 90° turns (branches at up to 90°, still on gentle curves)</label
+			>
 		{/if}
 		{#if p.mode === 'twostep'}
 			<div class="sl">
@@ -882,6 +888,8 @@
 		</div>
 		<label class="check"><input type="checkbox" bind:checked={showCov} /> Show cleared and missed ground</label>
 		<label class="check"><input type="checkbox" bind:checked={showThrow} /> Show throw ticks</label>
+		<label class="check"><input type="checkbox" bind:checked={showLines} /> Show plow lines and drives</label>
+		<label class="check"><input type="checkbox" bind:checked={showZones} /> Show spin zones and spins (blue)</label>
 
 		<h2>6. Watch it run</h2>
 		<div class="row">

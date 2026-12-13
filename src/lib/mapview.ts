@@ -30,6 +30,7 @@ export class MapView {
 	private gPath: Leaflet.LayerGroup;
 	private gThrow: Leaflet.LayerGroup;
 	private gSpin: Leaflet.LayerGroup;
+	private gZone: Leaflet.LayerGroup;
 	private gBot: Leaflet.LayerGroup;
 	private cov: Leaflet.LayerGroup | null = null;
 	dragging = false;
@@ -66,6 +67,7 @@ export class MapView {
 		this.gPath = L.layerGroup().addTo(this.map);
 		this.gThrow = L.layerGroup();
 		this.gSpin = L.layerGroup().addTo(this.map);
+		this.gZone = L.layerGroup().addTo(this.map);
 		this.gEdit = L.layerGroup().addTo(this.map);
 		this.gBot = L.layerGroup().addTo(this.map);
 		this.map.on('click', (e: Leaflet.LeafletMouseEvent) => h.click([e.latlng.lat, e.latlng.lng]));
@@ -189,6 +191,7 @@ export class MapView {
 		this.gPath.clearLayers();
 		this.gThrow.clearLayers();
 		this.gSpin.clearLayers();
+		this.gZone.clearLayers();
 		if (this.cov) {
 			this.map.removeLayer(this.cov);
 			this.cov = null;
@@ -218,9 +221,9 @@ export class MapView {
 		const ll = (pts: Pt[]) => pts.map(F.toLL);
 		for (const st of r.steps) {
 			if (st.kind === 'plow')
-				L.polyline(ll(st.pts), { color: st.warn ? C.bad : st.part1 ? C.zone : C.plow, weight: 5, opacity: 0.9 })
+				L.polyline(ll(st.pts), { color: st.warn ? C.bad : st.zone ? C.zone : C.plow, weight: 5, opacity: 0.9 })
 					.bindTooltip(st.label + (st.chute ? `, chute ${st.chute}` : ''))
-					.addTo(this.gPath);
+					.addTo(st.zone ? this.gZone : this.gPath);
 			else if (st.kind === 'transit') L.polyline(ll(st.pts), { color: C.tr, weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
 			else if (st.kind === 'pivot' && !st.hub)
 				L.circleMarker(F.toLL(st.at!), { radius: 5, color: st.ok ? C.ice : C.bad, weight: 2, fillOpacity: st.ok ? 0.2 : 0.6 })
@@ -250,10 +253,12 @@ export class MapView {
 		if (showThrow) this.gThrow.addTo(this.map);
 	}
 
-	layers(showCov: boolean, showThrow: boolean, showPath = true) {
+	/** showLines: the passes and drives; showZones: where it clears room to spin, and its spins */
+	layers(showCov: boolean, showThrow: boolean, showPath = true, showLines = true, showZones = true) {
 		if (this.cov) showCov && showPath ? this.cov.addTo(this.map) : this.map.removeLayer(this.cov);
 		showThrow && showPath ? this.gThrow.addTo(this.map) : this.map.removeLayer(this.gThrow);
-		for (const g of [this.gPath, this.gSpin]) showPath ? g.addTo(this.map) : this.map.removeLayer(g);
+		showPath && showLines ? this.gPath.addTo(this.map) : this.map.removeLayer(this.gPath);
+		for (const g of [this.gZone, this.gSpin]) showPath && showZones ? g.addTo(this.map) : this.map.removeLayer(g);
 	}
 
 	/** Draw the 42 x 28 in machine; p is the blower's front centre. */
