@@ -3161,7 +3161,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			return liveSpots;
 		};
-		const reach = (pts: Pt[], R: number) => {
+		// direct: only from the line's own start or behind it (a lane taken from its corridor, not
+		// joined partway along)
+		const reach = (pts: Pt[], R: number, direct = false) => {
 			const T = pts[0],
 				hT = angOf(sub(pts[1], pts[0])),
 				u0 = dir(hT),
@@ -3181,7 +3183,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					const w = sub(X, T);
 					return { X, d: w[0] * u0[0] + w[1] * u0[1], o: w[0] * nn[0] + w[1] * nn[1] };
 				})
-				.filter((c) => Math.abs(c.o) <= s / 2 && c.d > -15 && c.d < Lg - 0.3)
+				.filter((c) => Math.abs(c.o) <= s / 2 && c.d > -15 && c.d < (direct ? 0.05 : Lg - 0.3))
 				.sort((x, y) => Math.abs(x.d) - Math.abs(y.d));
 			let tries = 0;
 			for (const c of cands) {
@@ -3199,6 +3201,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			// or spin on a spot beside the line and plow a gentle S-curve over onto it, then on along it.
 			// The stretch of line before the curve meets it is left for later, the other way.
+			if (direct) return best;
 			if (!best || best.cost > 4) {
 				const side = live()
 					.map((X) => {
@@ -3412,6 +3415,16 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			fellBack = false;
 		// a hard stop, so an odd shape can never keep it going round for ever
 		let guard = 30 * (todo.length + cp.full.length) + 500;
+		// the lanes loop end to end: up one, spin in the corridor, down the next. The lane that carries
+		// the loop on (starting right here, the other way round from the last one) gets a little
+		// head start, so a lane the same way round only wins when the loop really can't go on
+		let lastDir: Pt | null = null;
+		const loopOn = (pts: Pt[]) => {
+			if (!lastDir || len(sub(pts[0], pose.p)) > 2.5) return 0;
+			const d = sub(pts[pts.length - 1], pts[0]),
+				L = len(d);
+			return L > 2 && (d[0] * lastDir[0] + d[1] * lastDir[1]) / L < -0.5 ? 4 : 0;
+		};
 		for (;;) {
 		while (todo.length && guard-- > 0) {
 			syncPose();
@@ -3420,7 +3433,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			for (let i = todo.length - 1; i >= 0; i--) if (!opts(todo[i]).length) todo.splice(i, 1);
 			if (!todo.length) break;
 			// making room first: a lane only once no setup drive can be reached
-			let pick: { x: Sg; plan: NonNullable<ReturnType<typeof reach>> } | null = null;
+			let pick: { x: Sg; plan: NonNullable<ReturnType<typeof reach>>; cost: number } | null = null;
 			for (const stage of [0, 1]) {
 				// it can't get onto a drive for less than the straight distance to it
 				const near = (pts: Pt[]) => {
@@ -3440,12 +3453,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					.flatMap(opts)
 					.map((c) => ({ ...c, lb: near(c.pts) }));
 				all.sort((a, b) => len(sub(a.pts[0], pose.p)) - len(sub(b.pts[0], pose.p)));
-				// the nearest few first, then the rest
-				for (const chunk of [all.slice(0, 8), all.slice(8)]) {
-					for (const c of chunk) {
-						if (pick && c.lb >= pick.plan.cost) continue;
-						const r = reach(c.pts, c.x.stage === 0 ? Rz : R);
-						if (r && (!pick || r.cost < pick.plan.cost)) pick = { x: c.x, plan: r };
+				// the nearest few first, then the rest; lanes taken from their corridor first, joined
+				// partway along only when none can be
+				for (const direct of stage === 1 ? [true, false] : [false]) {
+					for (const chunk of [all.slice(0, 8), all.slice(8)]) {
+						for (const c of chunk) {
+							const extra = c.x.stage === 1 ? -loopOn(c.pts) : 0;
+							if (pick && c.lb + extra >= pick.cost) continue;
+							const r = reach(c.pts, c.x.stage === 0 ? Rz : R, direct);
+							if (r && (!pick || r.cost + extra < pick.cost)) pick = { x: c.x, plan: r, cost: r.cost + extra };
+						}
+						if (pick) break;
 					}
 					if (pick) break;
 				}
@@ -3470,13 +3488,36 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const plowed = plowFresh(pick.plan.pts, pick.x.label, false, false, false);
 			for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = pick.x.tint;
 			lastPlow = plowed ? slice(pick.plan.pts, 0, plowed.d1) : null;
+			if (pick.x.stage === 1 && polyLen(pick.plan.pts) > 2) {
+				const q = pick.plan.pts,
+					d = sub(q[q.length - 1], q[0]);
+				lastDir = mul(d, 1 / (len(d) || 1));
+			}
 			syncPose();
 		}
 		if (!todo.length || fellBack || guard <= 0) break;
 		// a corridor it can't get to: run the lanes on through where it would have been, out to the
 		// edge, and back out of them along their own track
+		// (only the lanes it couldn't get to, not the ones already done between the corridors)
 		fellBack = true;
-		for (const [i, pts] of cp.full.entries()) todo.push({ pts, label: `Lane ${i + 1} out to the edge`, stage: 1, tint: 'red' });
+		const stuckLanes = new Set(todo.map((x) => /^Lane (\d+)$/.exec(x.label)?.[1]).filter((v): v is string => !!v).map(Number));
+		// and the others only where a real stretch of snow is still left on them
+		const snowy = (pts: Pt[]) => {
+			let n = 0;
+			for (let d = 0, L = polyLen(pts); d <= L; d += 0.2) {
+				const { p, h } = pointAt(pts, d),
+					nn = left(dir(h));
+				let k = 0;
+				for (const o of [-hw * 0.6, 0, hw * 0.6]) {
+					const c = cellAt(E, add(p, mul(nn, o)));
+					if (c >= 0 && E.ins[c] && !isClear(E, c)) k++;
+				}
+				if (k >= 2) n++;
+			}
+			return n * 0.2;
+		};
+		for (const [i, pts] of cp.full.entries())
+			if (stuckLanes.has(i + 1) || snowy(pts) >= 1) todo.push({ pts, label: `Lane ${i + 1} out to the edge`, stage: 1, tint: 'red' });
 		}
 		if (stuck) warnings.push(`${stuck} of the planned drives can't be reached over cleared ground without spinning on snow, so they are left out.`);
 		// back to the turning pad over cleared ground: the tree of spines doesn't know where it is
