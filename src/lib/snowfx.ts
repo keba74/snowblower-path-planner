@@ -39,6 +39,8 @@ export class SnowFx {
 	private shapes: { outer: Pt[]; holes: Pt[][] }[] = [];
 	private segs: PlowSeg[] = [];
 	private width = 0.61;
+	/** spin corridors (rings) and spin zones (circles) shaded over the snow, or nothing */
+	zones: { rings: Pt[][]; circles: { c: Pt; r: number }[] } | null = null;
 	enabled = true;
 	/** Playback view: snow over the area, erased behind the blade, with the passes still to come drawn on it. */
 	cover = false;
@@ -101,6 +103,28 @@ export class SnowFx {
 		}
 		ctx.stroke();
 		ctx.restore();
+		// the planned spin corridors and zones, shaded over the snow
+		if (this.zones) {
+			const mpp = this.metresPerPixel();
+			ctx.save();
+			ctx.fillStyle = 'rgba(61,220,151,0.22)';
+			ctx.strokeStyle = 'rgba(61,220,151,0.8)';
+			ctx.lineWidth = 1;
+			ctx.beginPath();
+			for (const r of this.zones.rings) ring(r);
+			ctx.fill('evenodd');
+			ctx.stroke();
+			ctx.fillStyle = 'rgba(61,220,151,0.4)';
+			ctx.lineWidth = 2;
+			for (const z of this.zones.circles) {
+				const c = px(z.c);
+				ctx.beginPath();
+				ctx.arc(c.x, c.y, z.r / mpp, 0, Math.PI * 2);
+				ctx.fill();
+				ctx.stroke();
+			}
+			ctx.restore();
+		}
 		// passes still to come, in their own colour where they have one
 		for (const [tint, col] of [
 			[undefined, 'rgba(255,122,26,0.9)'],

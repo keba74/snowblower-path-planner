@@ -3,7 +3,7 @@
 	import 'leaflet/dist/leaflet.css';
 	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
-	import { corridorPlan } from '../lib/cells';
+	import { corridorPlan, type CorridorPlan } from '../lib/cells';
 	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
@@ -220,6 +220,9 @@
 	}
 	function clearPlan() {
 		frame = null;
+		zonePlans = null;
+		mv?.drawZoneAreas(null, null, 0);
+		if (fx) fx.zones = null;
 		mv?.drawPlan(null, null, showCov, showThrow);
 		mv?.drawBot(null, 0, null, 0, 0, 0);
 		fx?.set([], null);
@@ -246,6 +249,16 @@
 		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
+	let zonePlans: CorridorPlan[] | null = null;
+	/** Fewest spin zones: shade the planned spin corridors and zones on the map and in Play */
+	let showAreas = $state(true);
+	function showZoneAreas() {
+		const on = showAreas && !!zonePlans && !!frame;
+		const r = spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid);
+		mv?.drawZoneAreas(on ? zonePlans : null, frame, r);
+		if (fx) fx.zones = on ? { rings: zonePlans!.flatMap((c) => c.corridors.flatMap((k) => k.rings)), circles: zonePlans!.flatMap((c) => c.zones.map((z) => ({ c: z, r }))) } : null;
+		fx?.draw(tPos, 0.35 * Math.max(4, speed));
+	}
 	let preview = $state.raw<{ name: string; parts: number; corridors: number; zones: number }[]>([]);
 	let compare = $state.raw<{ k: Mode; label: string; s: RunResult['stats'] | null }[]>([]);
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -283,16 +296,16 @@
 		const all: LL[] = [...areas.flatMap((a) => a.outer), ...(S.dock ? [S.dock] : [])] as LL[];
 		const f = new LocalFrame(all);
 		frame = f;
+		zonePlans = null;
 		if (p.mode === 'corners') {
 			// how each area is split: parts, spin corridors and corner spin zones
 			const hw = DEFAULTS.width / 2,
 				sp = DEFAULTS.width - p.overlap * IN;
 			const inRun = areas.filter((a) => runIds.includes(a.id));
-			preview = inRun.map((a) => {
-				const c = corridorPlan(inset(shapeRings(a.outer.map(f.toXY), a.holes.map((h) => h.map(f.toXY))), p.margin * IN), sp, hw, 2 * hw + 2 * sp, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid));
-				return { name: a.name, parts: c.parts.length, corridors: c.corridors.length, zones: c.zones.length };
-			});
+			zonePlans = inRun.map((a) => corridorPlan(inset(shapeRings(a.outer.map(f.toXY), a.holes.map((h) => h.map(f.toXY))), p.margin * IN), sp, hw, 2 * hw + 2 * sp, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid)));
+			preview = zonePlans.map((c, i) => ({ name: inRun[i].name, parts: c.parts.length, corridors: c.corridors.length, zones: c.zones.length }));
 		} else preview = [];
+		showZoneAreas();
 		let r: RunResult;
 		try {
 			r = runMode(f, areas, p.mode);
@@ -871,6 +884,7 @@
 		</div>
 		{#if p.mode === 'corners'}
 			<p class="hint">Green is plowed first, forward only, to make room: the outer lanes of each part (they link its corridors and clear the corner spin zones) and three passes along each spin corridor. All the green comes first; a lane it has to plow early to get to a spin zone counts as green too. Red are the lanes then plowed between the corridors. Where a corridor can't be reached, the lanes run on through it to the edge and back out. Green shows with the spin zones checkbox, red with the plow lines.</p>
+			<label class="check"><input type="checkbox" bind:checked={showAreas} onchange={showZoneAreas} /> Show the spin zones and corridors (shaded green), also in Play</label>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
 		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>

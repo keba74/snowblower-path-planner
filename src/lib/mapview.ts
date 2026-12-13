@@ -30,6 +30,7 @@ export class MapView {
 	private gShape: Leaflet.LayerGroup;
 	private gEdit: Leaflet.LayerGroup;
 	private gPath: Leaflet.LayerGroup;
+	private gArea: Leaflet.LayerGroup;
 	private gThrow: Leaflet.LayerGroup;
 	private gSpin: Leaflet.LayerGroup;
 	private gZone: Leaflet.LayerGroup;
@@ -66,6 +67,7 @@ export class MapView {
 			});
 		}
 		this.gShape = L.layerGroup().addTo(this.map);
+		this.gArea = L.layerGroup().addTo(this.map);
 		this.gPath = L.layerGroup().addTo(this.map);
 		this.gThrow = L.layerGroup();
 		this.gSpin = L.layerGroup().addTo(this.map);
@@ -257,37 +259,28 @@ export class MapView {
 	}
 
 	/** Fewest spin zones preview: the parts, the spin corridors across their ends, and the corner spin zones. */
-	drawPreview(plans: CorridorPlan[], F: LocalFrame, spinR: number) {
+	/** Fewest spin zones: the parts, spin corridors and corner spin zones, shaded under the paths. */
+	drawZoneAreas(plans: CorridorPlan[] | null, F: LocalFrame | null, spinR: number) {
 		const { L } = this;
-		this.drawPlan(null, null, false, false);
+		this.gArea.clearLayers();
+		if (!plans || !F) return;
 		const ll = (r: Pt[]) => r.map(F.toLL);
 		for (const cp of plans) {
-			cp.parts.forEach((pt, i) => {
-				for (const r of pt.rings)
-					L.polygon(ll(r), { color: '#fff', weight: 1.5, dashArray: '5 5', fillColor: ['#3ddc97', '#4fc3ff', '#ffd166', '#c792ea'][i % 4], fillOpacity: 0.15, interactive: false }).addTo(this.gPath);
-				// the lane direction, as an arrow through the middle
-				const pts = pt.rings.flat(),
-					c: Pt = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length],
-					u: Pt = [Math.cos(pt.th), Math.sin(pt.th)];
-				const a: Pt = [c[0] - u[0] * 1.5, c[1] - u[1] * 1.5],
-					b: Pt = [c[0] + u[0] * 1.5, c[1] + u[1] * 1.5];
-				L.polyline(ll([a, b]), { color: '#fff', weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
-				for (const e of [a, b]) {
-					const d = e === b ? 1 : -1;
-					L.polyline(ll([[e[0] - d * u[0] * 0.5 - u[1] * 0.35, e[1] - d * u[1] * 0.5 + u[0] * 0.35], e, [e[0] - d * u[0] * 0.5 + u[1] * 0.35, e[1] - d * u[1] * 0.5 - u[0] * 0.35]]), { color: '#fff', weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
-				}
+			cp.parts.forEach((pt) => {
+				for (const r of pt.rings) L.polygon(ll(r), { color: '#fff', weight: 1.5, dashArray: '5 5', fill: false, interactive: false }).addTo(this.gArea);
 			});
 			for (const c of cp.corridors)
-				for (const r of c.rings) L.polygon(ll(r), { color: '#3ddc97', weight: 1, opacity: 0.5, fillColor: '#3ddc97', fillOpacity: 0.12 }).bindTooltip('Spin corridor: cleared first, forward only, from the spin zones at its ends').addTo(this.gZone);
+				for (const r of c.rings)
+					L.polygon(ll(r), { color: '#3ddc97', weight: 1, opacity: 0.8, fillColor: '#3ddc97', fillOpacity: 0.22 }).bindTooltip('Spin corridor: cleared first, forward only').addTo(this.gArea);
 			for (const z of cp.zones)
-				L.circle(F.toLL(z), { radius: spinR, color: '#3ddc97', weight: 2, fillColor: '#3ddc97', fillOpacity: 0.45 }).bindTooltip('Corner spin zone: carved first, then the corridor grows from it').addTo(this.gZone);
-			// what it plows first to make room (green), then the lanes between the corridors (red)
-			for (const pl of cp.setup) L.polyline(ll(pl), { color: '#3ddc97', weight: 3, opacity: 0.95 }).bindTooltip('Making room first: forward only').addTo(this.gZone);
-			for (const pl of cp.lanes) L.polyline(ll(pl), { color: '#ff3b4e', weight: 3, opacity: 0.9 }).bindTooltip('Lane between the spin corridors').addTo(this.gPath);
+				L.circle(F.toLL(z), { radius: spinR, color: '#3ddc97', weight: 2, fillColor: '#3ddc97', fillOpacity: 0.4 }).bindTooltip('Corner spin zone').addTo(this.gArea);
 		}
 	}
 
 	/** showLines: the passes and drives; showZones: where it clears room to spin, and its spins */
+	areas(show: boolean) {
+		show ? this.gArea.addTo(this.map) : this.map.removeLayer(this.gArea);
+	}
 	layers(showCov: boolean, showThrow: boolean, showPath = true, showLines = true, showZones = true) {
 		if (this.cov) showCov && showPath ? this.cov.addTo(this.map) : this.map.removeLayer(this.cov);
 		showThrow && showPath ? this.gThrow.addTo(this.map) : this.map.removeLayer(this.gThrow);
