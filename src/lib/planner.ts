@@ -687,21 +687,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let nLaps = Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
 	// fewer laps where the band would take most of the area
 	while (nLaps > 0 && ringsArea(inset(rings0, P.margin + nLaps * s)) < 0.2 * area0) nLaps--;
-	let lapRings: LapRing[] = [],
-		rhoL = R;
+	// The edge laps follow the edges round sharp corners, turning up to 90° on the spot: by then
+	// the middle is cleared, and every lap clears what's left right to the edge.
+	let lapRings: LapRing[] = [];
+	const rhoL = Math.min(R, 1.5);
 	if (nLaps > 0) {
-		const cK = P.margin + hw + (nLaps - 1) * s,
-			plainLen = ringsLen(inset(rings0, cK));
-		// corners rounded to the curve radius, or tighter where that would cut off much of the lap
-		let rr = roundedRing(rings0, cK, rhoL);
-		while (rhoL > 2 * FT + 1e-9 && ringsLen(rr) < 0.85 * plainLen) {
-			rhoL = Math.max(2 * FT, rhoL / 2);
-			rr = roundedRing(rings0, cK, rhoL);
-		}
-		lapRings = rr.map((r) => lapRing(r, rhoL));
+		const cK = P.margin + hw + (nLaps - 1) * s;
+		lapRings = roundedRing(rings0, cK, 0.02).map((r) => lapRing(r, 0.02));
 		if (!lapRings.length) nLaps = 0;
-		else if (rhoL < R - 1e-6)
-			warnings.push(`The edge laps turn the corners on ${Math.round((rhoL / FT) * 10) / 10} ft curves, since ${Math.round(R / FT)} ft curves would cut most of the corners off.`);
 	}
 	const band = nLaps * s;
 	/** how far the passes stop short of the edges: the margin, plus the band left for the edge laps */
@@ -2070,7 +2063,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const lapLabel = (j: number) => `Edge lap ${nLaps - j + 1} of ${nLaps}${j === 1 ? ', along the edge' : ''}`;
 	/** vertices along ring v from index i covering about L metres */
 	const span = (v: Pt[], L: number) => Math.max(2, Math.ceil(L / 0.25));
-	/** S-curve length to move over by o with curves no tighter than rhoL (cosine profile) */
+	/** S-curve length to move over by o onto the next lap (cosine profile, curves of about rhoL) */
 	const sLenFor = (o: number) => Math.max(1.5, Math.PI * Math.sqrt((Math.abs(o) * rhoL) / 2));
 	const prof = (x: number) => (1 - Math.cos(Math.PI * Math.max(0, Math.min(1, x)))) / 2;
 	function plowLap(pts: Pt[], label: string) {
