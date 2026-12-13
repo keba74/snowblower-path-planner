@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import 'leaflet/dist/leaflet.css';
-	import { FT, IN, DEFAULTS, polyLen, inside, type Pt, type Step } from '../lib/planner';
+	import { FT, IN, DEFAULTS, pivotBack, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { LocalFrame, type LL } from '../lib/geo';
 	import { MapView, type Tool } from '../lib/mapview';
@@ -299,7 +299,7 @@
 	}
 
 	// ---------- playback ----------
-	type Seg = { si: number; t0: number; t1: number; pivot?: boolean; at?: Pt; h0?: number; dh?: number; a?: Pt; b?: Pt; h?: number };
+	type Seg = { si: number; t0: number; t1: number; pivot?: boolean; c?: boolean; at?: Pt; h0?: number; dh?: number; a?: Pt; b?: Pt; h?: number; s0?: number };
 	let TL: Seg[] = [];
 	let tlLen = $state(0);
 	let tPos = $state(0);
@@ -316,12 +316,15 @@
 		result!.steps.forEach((st: Step, si) => {
 			if (st.kind === 'pivot') {
 				const from = st.from ?? st.heading!;
-				const d = Math.atan2(Math.sin(st.heading! - from), Math.cos(st.heading! - from));
+				let d = Math.atan2(Math.sin(st.heading! - from), Math.cos(st.heading! - from));
+				// the planner may send it the long way round, to keep the body off snow
+				if (st.way && Math.abs(d) > 1e-6 && Math.sign(d) !== st.way) d += st.way * 2 * Math.PI;
 				const dur = Math.abs(d) * 0.6 + 0.3;
-				TL.push({ si, t0: t, t1: t + dur, pivot: true, at: st.at, h0: from, dh: d });
+				TL.push({ si, t0: t, t1: t + dur, pivot: true, c: !!st.centred, at: st.at, h0: from, dh: d });
 				t += dur;
 				return;
 			}
+			let s0 = 0;
 			for (let q = 1; q < st.pts.length; q++) {
 				const a = st.pts[q - 1],
 					b = st.pts[q],
@@ -329,8 +332,9 @@
 				if (L < 1e-6) continue;
 				let h = Math.atan2(b[1] - a[1], b[0] - a[0]);
 				if (st.kind === 'reverse') h += Math.PI;
-				TL.push({ si, t0: t, t1: t + L, a, b, h });
+				TL.push({ si, t0: t, t1: t + L, a, b, h, s0 });
 				t += L;
+				s0 += L;
 			}
 		});
 		tlLen = t;
@@ -364,6 +368,17 @@
 		fx?.setPlan(shapes, segs, DEFAULTS.width);
 	}
 
+	const BACK = pivotBack(DEFAULTS.machineLen);
+	/** the point distance d along a polyline, or null when d is off either end */
+	function along(pts: Pt[], d: number): Pt | null {
+		if (d < 0) return null;
+		for (let i = 1; i < pts.length; i++) {
+			const L = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+			if (d <= L) return L < 1e-9 ? pts[i] : [pts[i - 1][0] + ((pts[i][0] - pts[i - 1][0]) * d) / L, pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * d) / L];
+			d -= L;
+		}
+		return null;
+	}
 	function poseAt(t: number) {
 		let lo = 0,
 			hi = TL.length - 1;
@@ -375,8 +390,20 @@
 		const e = TL[lo];
 		if (!e) return null;
 		const f = Math.max(0, Math.min(1, (t - e.t0) / (e.t1 - e.t0 || 1)));
-		if (e.pivot) return { p: e.at!, h: e.h0! + e.dh! * f, si: e.si };
-		return { p: [e.a![0] + (e.b![0] - e.a![0]) * f, e.a![1] + (e.b![1] - e.a![1]) * f] as Pt, h: e.h!, si: e.si };
+		if (e.pivot) {
+			// it spins round the middle of its tracks, so the blower swings round it
+			const h = e.h0! + e.dh! * f;
+			const p: Pt = e.c ? [e.at![0] + BACK * Math.cos(h), e.at![1] + BACK * Math.sin(h)] : e.at!;
+			return { p, h, si: e.si };
+		}
+		const p: Pt = [e.a![0] + (e.b![0] - e.a![0]) * f, e.a![1] + (e.b![1] - e.a![1]) * f];
+		// the body trails the blower along the track it drove, so it lines up with the middle of the tracks
+		const st = result!.steps[e.si],
+			sNow = e.s0! + (e.t1 - e.t0) * f,
+			rev = st.kind === 'reverse',
+			q = along(st.pts, rev ? sNow + BACK : sNow - BACK);
+		const h = q && Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.2 ? Math.atan2(p[1] - q[1], p[0] - q[0]) : e.h!;
+		return { p, h, si: e.si };
 	}
 	function showPose() {
 		if (!result || !result.steps.length || !TL.length) {
@@ -952,8 +979,8 @@
 
 		<h2>Assumptions</h2>
 		<p class="assume">
-			Each area is entered by a pathway; the pathway's last stretch sets the heading the machine drives in on. The machine drives in on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The path point is the front centre of the 24 in blower; the body is 42 × 28 in. A spin needs
-			its whole 25 in radius circle cleared. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
+			Each area is entered by a pathway; the pathway's last stretch sets the heading the machine drives in on. The machine drives in on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The machine is a Yarbo Core (26 × 22 in, on two tracks) with the snow blower module out front (28 in wide, 42 in long overall). The path point is the front centre of the 24 in blower. It spins round the middle of its tracks, 28.5 in behind that point, so a spin needs
+			its whole 32 in radius circle cleared, out to the blower's front corners. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
 			sidewalks in the Yarbo app.
 		</p>
 	</aside>

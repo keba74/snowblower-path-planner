@@ -1,6 +1,7 @@
 import type * as Leaflet from 'leaflet';
 import type { LL, LocalFrame } from './geo';
 import type { Grid, Pt, Step } from './planner';
+import { CORE, pivotBack } from './planner';
 import type { SiteState } from './store';
 
 export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | null;
@@ -261,21 +262,35 @@ export class MapView {
 		for (const g of [this.gZone, this.gSpin]) showPath && showZones ? g.addTo(this.map) : this.map.removeLayer(g);
 	}
 
-	/** Draw the 42 x 28 in machine; p is the blower's front centre. */
+	/**
+	 * Draw the machine from above, to scale: the Yarbo Core (67 x 56 cm, its two tracks along the sides)
+	 * with the snow blower module out front (72 cm wide, 106 cm long overall). p is the blower's front
+	 * centre; the dot is the middle of the tracks, which it spins round.
+	 */
 	drawBot(p: Pt | null, h: number, F: LocalFrame | null, len: number, wid: number, blade: number) {
 		this.gBot.clearLayers();
 		if (!p || !F) return;
-		const c = Math.cos(h),
+		const L = this.L,
+			c = Math.cos(h),
 			s = Math.sin(h);
 		const k = (x: number, y: number) => F.toLL([p[0] + c * x - s * y, p[1] + s * x + c * y]);
-		this.L.polygon([k(0, wid / 2), k(0, -wid / 2), k(-len, -wid / 2), k(-len, wid / 2)], {
-			color: '#0f1c26',
-			weight: 1,
-			fillColor: C.plow,
-			fillOpacity: 1,
-			interactive: false
-		}).addTo(this.gBot);
-		this.L.polyline([k(0, blade / 2), k(0, -blade / 2)], { color: '#fff', weight: 3, interactive: false }).addTo(this.gBot);
+		const box = (x0: number, x1: number, w: number, opt: Leaflet.PolylineOptions, y = 0) =>
+			L.polygon([k(x0, y + w / 2), k(x1, y + w / 2), k(x1, y - w / 2), k(x0, y - w / 2)], { weight: 1, fillOpacity: 1, interactive: false, ...opt }).addTo(this.gBot);
+		const coreL = CORE.len,
+			coreW = CORE.wid,
+			tw = 0.13,
+			nose = len - coreL;
+		// tracks, then the Core body between them
+		for (const sd of [1, -1]) box(-len, -nose, tw, { color: '#05080b', fillColor: '#1b2229' }, sd * (coreW / 2 - tw / 2));
+		box(-len + 0.04, -nose - 0.02, coreW - 2 * tw, { color: '#05080b', fillColor: '#5d6b77' });
+		// the blower module: housing out front, sitting back over the Core
+		box(-nose - 0.17, 0, wid, { color: '#0f1c26', fillColor: C.plow });
+		box(-nose - 0.17, -nose + 0.02, coreW - 0.06, { color: '#0f1c26', fillColor: '#d9630f' });
+		// the auger opening along the front, and the chute on top
+		L.polyline([k(-0.02, blade / 2), k(-0.02, -blade / 2)], { color: '#fff', weight: 3, interactive: false }).addTo(this.gBot);
+		L.circleMarker(k(-nose * 0.55, 0), { radius: 3, color: '#0f1c26', weight: 1, fillColor: '#ffd9b8', fillOpacity: 1, interactive: false }).addTo(this.gBot);
+		// middle of the tracks: where it spins
+		L.circleMarker(k(-pivotBack(len), 0), { radius: 2, color: '#fff', weight: 1, fillColor: '#fff', fillOpacity: 1, interactive: false }).addTo(this.gBot);
 	}
 
 	fit(S: SiteState) {

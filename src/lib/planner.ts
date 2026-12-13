@@ -91,6 +91,10 @@ export interface Step {
 	zone?: boolean;
 	/** Ideal reference: a spin allowed anywhere, even where the real machine might get stuck */
 	free?: boolean;
+	/** which way the spin turns: +1 counter-clockwise, -1 clockwise (the shorter way if not set) */
+	way?: number;
+	/** a spin whose `at` is the middle of the tracks it turns round, with the steps on either side lined up to it */
+	centred?: boolean;
 }
 
 export interface Grid {
@@ -162,6 +166,16 @@ export const DEFAULTS: PlanOptions = {
 	cell: 0.2,
 	spinFallback: true
 };
+
+/**
+ * Yarbo Core (67 x 56 cm) with the snow blower module in front: about 106 x 72 cm overall, the
+ * blade at the front. It spins round the middle of its tracks, which is the middle of the Core.
+ */
+export const CORE = { len: 0.67, wid: 0.56 };
+/** How far the middle of the tracks is behind the front of the blower. */
+export const pivotBack = (machineLen: number) => machineLen - CORE.len / 2;
+/** The circle the machine sweeps when it spins: out to the blower's front corners. */
+export const spinRadius = (machineLen: number, machineWid: number) => Math.hypot(pivotBack(machineLen), machineWid / 2);
 
 // ---------- vector helpers ----------
 const sub = (a: Pt, b: Pt): Pt => [a[0] - b[0], a[1] - b[1]];
@@ -404,6 +418,110 @@ function freshShare(g: Grid, pts: Pt[], hw: number): { share: number; area: numb
 	}
 	const ratio = all ? fresh / all : 0;
 	return { share: ratio, area: ratio * polyLen(pts) * 2 * hw };
+}
+
+/**
+ * The plan's spins are at spots whose whole spin circle is cleared. The real machine turns round the
+ * middle of its tracks, so it drives on until that middle is over the spot before it spins, and after
+ * the spin its blade sits `back` ahead of the spot in the new direction. Line up the drives on either
+ * side of each spin with that. All of it stays inside the cleared circle, so nothing else changes.
+ */
+export function centreSpins(steps: Step[], back: number) {
+	const u = (h: number): Pt => [Math.cos(h), Math.sin(h)];
+	const near = (a: Pt, b: Pt) => len(sub(a, b)) < 0.05;
+	const dot = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
+	const trims = new Map<number, number>();
+	const flip = (st: Step) => {
+		st.kind = st.kind === 'reverse' ? 'transit' : 'reverse';
+		if (st.kind === 'reverse') st.label = 'Back up a little on cleared ground';
+		else st.label = 'Drive on a little over cleared ground';
+	};
+	// move the last point to E, dropping corners it passes
+	const setEnd = (st: Step, E: Pt) => {
+		const pts = st.pts.slice();
+		const d0 = sub(pts[pts.length - 1], pts[pts.length - 2]);
+		while (pts.length > 2 && dot(sub(E, pts[pts.length - 2]), sub(pts[pts.length - 2], pts[pts.length - 3])) < 0) pts.splice(pts.length - 2, 1);
+		pts[pts.length - 1] = E;
+		st.pts = pts;
+		if (pts.length === 2 && dot(sub(E, pts[0]), d0) < 0 && st.kind !== 'plow') flip(st);
+	};
+	const setStart = (st: Step, S: Pt, i: number) => {
+		const pts = st.pts.slice();
+		const d0 = sub(pts[1], pts[0]),
+			L0 = len(d0);
+		if (st.kind === 'plow' && L0 > 1e-9) trims.set(i, dot(sub(S, pts[0]), d0) / L0);
+		while (pts.length > 2 && dot(sub(pts[1], S), sub(pts[2], pts[1])) < 0) pts.splice(1, 1);
+		pts[0] = S;
+		st.pts = pts;
+		if (pts.length === 2 && dot(sub(pts[1], S), d0) < 0) {
+			if (st.kind === 'plow') st.kind = 'transit';
+			else flip(st);
+		}
+	};
+	steps.forEach((st, i) => {
+		if (st.kind !== 'pivot' || st.centred) return;
+		st.centred = true;
+		const X = st.at!,
+			f = st.from ?? st.heading!,
+			t = st.heading!;
+		const prev = steps[i - 1],
+			next = steps[i + 1];
+		if (prev && prev.kind !== 'pivot' && prev.pts.length >= 2 && near(prev.pts[prev.pts.length - 1], X)) setEnd(prev, add(X, mul(u(f), back)));
+		if (next && next.kind !== 'pivot' && next.pts.length >= 2 && near(next.pts[0], X)) setStart(next, add(X, mul(u(t), back)), i + 1);
+	});
+	// the snow thrown along a pass is placed by distance from its start
+	for (const [i, d] of trims) {
+		const st = steps[i];
+		if (st.throwMarks) st.throwMarks = st.throwMarks.map((m) => ({ ...m, d: Math.max(0, m.d - d) }));
+	}
+	for (const st of steps)
+		if (st.throwMarks?.some((m) => m.pickedStep != null && trims.has(m.pickedStep)))
+			st.throwMarks = st.throwMarks.map((m) => (m.pickedStep != null && trims.has(m.pickedStep) ? { ...m, pickedD: Math.max(0, (m.pickedD ?? 0) - trims.get(m.pickedStep)!) } : m));
+}
+
+/**
+ * Which way it can spin round c from heading f to t without the body touching snow or leaving the
+ * area: +1 counter-clockwise, -1 clockwise, 0 neither. The body reaches `ahead` in front of c (the
+ * blower) and `behind` it (the back of the Core), `half` to each side. The shorter way is tried first.
+ */
+export function spinWay(g: Grid, c: Pt, f: number, t: number, ahead: number, behind: number, half: number, before = Infinity): number {
+	const d = wrap(t - f);
+	const R = Math.hypot(Math.max(ahead, behind), half);
+	const i0 = Math.floor((c[0] - R - g.x0) / g.cell),
+		i1 = Math.floor((c[0] + R - g.x0) / g.cell),
+		j0 = Math.floor((c[1] - R - g.y0) / g.cell),
+		j1 = Math.floor((c[1] + R - g.y0) / g.cell);
+	// a little slack for grid rounding along the outline
+	const sl = 0.5 * g.cell;
+	const bad = (k: number) => !g.ins[k] || (before === Infinity ? !isClear(g, k) : !(g.clr[k] >= 0 && g.clr[k] < before));
+	const ok = (sg: number) => {
+		const total = sg > 0 ? (d >= 0 ? d : d + 2 * Math.PI) : d <= 0 ? -d : 2 * Math.PI - d;
+		const n = Math.max(1, Math.ceil(total / 0.06));
+		for (let j = j0; j <= j1; j++)
+			for (let i = i0; i <= i1; i++) {
+				const dx = g.x0 + (i + 0.5) * g.cell - c[0],
+					dy = g.y0 + (j + 0.5) * g.cell - c[1];
+				if (dx * dx + dy * dy > R * R) continue;
+				if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) {
+					// off the grid is outside the area: only a problem if the body goes there
+				}
+				let hit = false;
+				for (let q = 0; q <= n && !hit; q++) {
+					const a = f + (sg * total * q) / n,
+						x = Math.cos(a) * dx + Math.sin(a) * dy,
+						y = -Math.sin(a) * dx + Math.cos(a) * dy;
+					if (x <= ahead - sl && x >= -behind + sl && Math.abs(y) <= half - sl) hit = true;
+				}
+				if (!hit) continue;
+				if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return false;
+				if (bad(j * g.nx + i)) return false;
+			}
+		return true;
+	};
+	const first = d >= 0 ? 1 : -1;
+	if (ok(first)) return first;
+	if (ok(-first)) return -first;
+	return 0;
 }
 
 /** True when every snow cell under the machine's spin circle is already cleared. */
@@ -695,7 +813,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const s = P.width - P.overlap,
 		hw = P.width / 2,
 		R = P.radius;
-	const halfFoot = Math.hypot(P.machineLen, P.machineWid) / 2;
+	const halfFoot = spinRadius(P.machineLen, P.machineWid);
+	const BACK = pivotBack(P.machineLen);
 	// ----- edge laps: leave a band along every edge for laps at the end, inside to outside -----
 	const rings0 = shapeRings(A.outer, A.holes);
 	const area0 = ringsArea(rings0);
@@ -736,7 +855,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	while (((bb[2] - bb[0]) / cell) * ((bb[3] - bb[1]) / cell) > 250000) cell *= 1.4;
 	const g = makeGrid(A, cell);
 	/** room to spin on what the plan has cleared so far; the edge band is still snow then */
-	const spinG = (p: Pt) => spinOK(g, p, halfFoot + g.cell) && (band === 0 || edgeDist(p) >= M + halfFoot);
+	const spinG = (p: Pt) => spinOK(g, p, halfFoot + 0.5 * g.cell) && (band === 0 || edgeDist(p) >= M + halfFoot);
 	// the edge band is left for the laps, so the passes inside don't try to reach it
 	if (band > 0)
 		for (let k = 0; k < g.ins.length; k++)
@@ -1776,7 +1895,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	function poseAfter(list: Step[], p: Pt, h: number): { p: Pt; h: number } {
 		for (const st of list) {
 			if (st.kind === 'pivot') {
-				p = st.at!;
+				p = st.centred ? add(st.at!, mul(dir(st.heading!), BACK)) : st.at!;
 				h = st.heading!;
 			} else if (st.pts.length >= 2) {
 				const a = st.pts[st.pts.length - 2],
@@ -2054,7 +2173,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		curNode = nd.parent;
 		curD = nd.attachD;
 		const plowed = plowFresh(nd.pts, label, nd.warn, second, false);
-		const dEnd = plowed ? plowed.d1 : nd.len;
+		if (!plowed) {
+			// nothing left to plow after all: it stays where the pass leaves its parent
+			lastPlow = null;
+			syncPose();
+			return;
+		}
+		const dEnd = plowed.d1;
 		lastPlow = slice(nd.pts, 0, dEnd);
 		curNode = nd;
 		curD = dEnd;
@@ -2604,25 +2729,34 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		};
 		let p = entry,
 			h = h0;
+		// it spins round the middle of its tracks, BACK behind the blade
+		const mid = (): Pt => add(p, mul(dir(h), -BACK));
 		const turn = (to: number) => {
 			if (Math.abs(wrap(to - h)) < 1e-3) return;
-			raw.push({ kind: 'pivot', pts: [], at: p, heading: to, label: 'Spin 90° (ideal: allowed anywhere)', free: true });
+			const c = mid();
+			raw.push({ kind: 'pivot', pts: [], at: c, heading: to, label: 'Spin 90° (ideal: allowed anywhere)', free: true, centred: true });
 			h = to;
+			p = add(c, mul(dir(to), BACK));
 		};
-		const driveTo = (T: Pt) => {
-			const w = wayTo(p, T);
+		// drive (the middle of the tracks along the shortest way) until the blade is at T facing hT
+		const goTo = (T: Pt, hT: number) => {
+			const C = add(T, mul(dir(hT), -BACK));
+			let c = mid();
+			const w = wayTo(c, C);
 			for (let i = 1; i < w.length; i++) {
-				if (len(sub(w[i], p)) < 0.05) continue;
-				const hh = angOf(sub(w[i], p));
+				if (len(sub(w[i], c)) < 0.05) continue;
+				const hh = angOf(sub(w[i], c));
 				// a short hop backwards is quicker than turning round twice
-				if (Math.abs(wrap(hh - h - Math.PI)) < 0.05 && len(sub(w[i], p)) < 1.5) {
-					raw.push({ kind: 'reverse', pts: [p, w[i]], label: 'Back up a little' });
+				if (Math.abs(wrap(hh - h - Math.PI)) < 0.05 && len(sub(w[i], c)) < 1.5) {
+					raw.push({ kind: 'reverse', pts: [p, add(w[i], mul(dir(h), BACK))], label: 'Back up a little' });
 				} else {
 					turn(hh);
-					raw.push({ kind: 'transit', pts: [p, w[i]], label: 'Drive over to the next lane' });
+					raw.push({ kind: 'transit', pts: [p, add(w[i], mul(dir(h), BACK))], label: 'Drive over to the next lane' });
 				}
-				p = w[i];
+				c = w[i];
+				p = add(c, mul(dir(h), BACK));
 			}
+			turn(hT);
 		};
 		const quarter = (a: number, b: number) => Math.round(Math.abs(wrap(b - a)) / (Math.PI / 2) - 1e-6);
 		const left0 = segs.slice();
@@ -2653,8 +2787,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			curPart = sg.part;
 			const a = rev ? sg.b : sg.a,
 				b = rev ? sg.a : sg.b;
-			driveTo(a);
-			turn(angOf(sub(b, a)));
+			goTo(a, angOf(sub(b, a)));
 			raw.push({ kind: 'plow', pts: [a, b], label: redo ? `Second pass: lane ${++k}` : `Lane ${++k}`, second: !!redo });
 			p = b;
 		}
@@ -2668,9 +2801,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					if (len(sub(q, p)) < len(sub(r[i0], p))) i0 = i;
 				});
 				const loop = [...r.slice(i0), ...r.slice(0, i0), r[i0]];
-				driveTo(loop[0]);
 				const first = loop.find((q) => len(sub(q, loop[0])) > 0.05);
-				if (first) turn(angOf(sub(first, loop[0])));
+				goTo(loop[0], first ? angOf(sub(first, loop[0])) : h);
 				raw.push({ kind: 'plow', pts: loop, label: `Edge lap ${nLaps - j + 1} of ${nLaps}${j === 1 ? ', along the edge' : ''}` });
 				p = loop[loop.length - 1];
 				const lastQ = [...loop].reverse().find((q) => len(sub(q, p)) > 0.05);
@@ -2678,8 +2810,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 		}
 		// back to the entry, facing in, ready to back out to the dock
-		driveTo(entry);
-		turn(h0);
+		goTo(entry, h0);
 	}
 
 	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
@@ -2868,6 +2999,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (st.kind !== 'pivot') return;
 		if (!st.hub) fieldSpins++;
 		// a little slack for grid rounding at the circle's rim
+		// the way round that keeps the body off snow, if the shorter way doesn't
+		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, hw, idx);
+		if (way) st.way = way;
 		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx);
 		if (!st.ok) badSpin++;
 	});

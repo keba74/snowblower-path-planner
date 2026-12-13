@@ -6,7 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
-import { plan, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
+import { plan, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
 
 export interface AreaXY {
 	id: string;
@@ -153,7 +153,7 @@ export function buildRun(
 	const warnings: string[] = [];
 	const byId = new Map(areas.map((a) => [a.id, a]));
 	const runSet = new Set(runAreaIds.filter((id) => byId.has(id)));
-	const halfFoot = Math.hypot(full.machineLen, full.machineWid) / 2;
+	const halfFoot = spinRadius(full.machineLen, full.machineWid);
 	const empty: RunResult = {
 		steps: [],
 		grids: [],
@@ -502,6 +502,8 @@ export function buildRun(
 	});
 	for (const st of seq)
 		if (st.throwMarks) st.throwMarks = st.throwMarks.map((m) => (m.pickedStep != null ? { ...m, pickedStep: remap.get(m.pickedStep) ?? m.pickedStep } : m));
+	// it spins round the middle of its tracks: line the drives up with that
+	centreSpins(seq, pivotBack(full.machineLen));
 
 	// ----- totals -----
 	const st = empty.stats;
