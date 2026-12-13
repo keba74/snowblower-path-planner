@@ -235,8 +235,12 @@ export interface CorridorPlan {
 	/** drives that make room first, forward only: carving each zone, the corridor passes, and the
 	 * outer lane of each part that links its corridors */
 	setup: Pt[][];
+	/** what each setup drive is for */
+	setupKind: ('zone' | 'corridor' | 'link')[];
 	/** the lanes then plowed between the corridors */
 	lanes: Pt[][];
+	/** the same lanes, full length (for when a corridor can't be reached) */
+	full: Pt[][];
 }
 
 const rectOf = (a: Pt, b: Pt, half: number): Pt[] => {
@@ -402,34 +406,40 @@ export function corridorPlan(rings: Pt[][], s: number, hw: number, wc: number, r
 		else zones.push(inward(first, 1), inward(last, -1));
 	}
 	const setup: Pt[][] = [],
-		lanes: Pt[][] = [];
-	// each zone carved forward only: in along the lane, back out, in again angled either side
-	for (const z of zones)
-		for (const a of [0, 0.6, -0.6]) {
-			const d: Pt = [Math.cos(th + a), Math.sin(th + a)];
-			setup.push([
-				[z[0] - d[0] * rz, z[1] - d[1] * rz],
-				[z[0] + d[0] * rz, z[1] + d[1] * rz]
-			]);
-		}
+		setupKind: CorridorPlan['setupKind'] = [],
+		lanes: Pt[][] = [],
+		full: Pt[][] = [];
 	// three passes along each corridor, from zone to zone
 	for (const g of groups) {
 		const ix = g.ends.map((_, i) => i).sort((a, b) => along(g.ends[a]) - along(g.ends[b]));
 		for (const k of [-1, 0, 1]) {
 			const pl = ix.map((i): Pt => [g.ends[i][0] + u[0] * g.ins[i] * k * (g.ws[i] / 3), g.ends[i][1] + u[1] * g.ins[i] * k * (g.ws[i] / 3)]);
-			if (pl.length >= 2) setup.push(pl);
+			if (pl.length >= 2) {
+				setup.push(pl);
+				setupKind.push('corridor');
+			}
 		}
 	}
 	// the outer lane of each part links its two corridors; the rest are plowed between them
+	// the three outer lanes on each side of a part, plowed full length, link its corridors and
+	// clear the corner spin zones where they meet them
 	for (const r of runs) {
 		const vs = r.segs.map((g) => along([(g.a[0] + g.b[0]) / 2, (g.a[1] + g.b[1]) / 2]));
-		const lo = Math.min(...vs),
-			hi = Math.max(...vs);
+		const rank = vs.map((v) => vs.filter((w) => w < v).length);
+		const nL = vs.length,
+			k = Math.max(1, Math.ceil((rz + hw) / s));
 		r.segs.forEach((g, i) => {
-			if (vs[i] === lo || vs[i] === hi) return void setup.push([g.a, g.b]);
+			if (rank[i] < k || rank[i] >= nL - k) {
+				setup.push([g.a, g.b]);
+				setupKind.push('link');
+				return;
+			}
 			const w = Math.min(wc, (g.ub - g.ua) / 2);
-			if (g.ub - g.ua - 2 * w > 0.3) lanes.push([[g.a[0] + u[0] * w, g.a[1] + u[1] * w], [g.b[0] - u[0] * w, g.b[1] - u[1] * w]]);
+			if (g.ub - g.ua - 2 * w > 0.3) {
+				lanes.push([[g.a[0] + u[0] * w, g.a[1] + u[1] * w], [g.b[0] - u[0] * w, g.b[1] - u[1] * w]]);
+				full.push([g.a, g.b]);
+			}
 		});
 	}
-	return { th, parts, corridors, zones, setup, lanes };
+	return { th, parts, corridors, zones, setup, setupKind, lanes, full };
 }

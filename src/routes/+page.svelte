@@ -20,6 +20,8 @@
 	let showThrow = $state(false);
 	let showLines = $state(true);
 	let showZones = $state(true);
+	/** area edges, pathways and the dock can't be dragged until unlocked */
+	let locked = $state(true);
 	let sites = $state<SavedSite[]>([]);
 	let siteName = $state('');
 	let io = $state('');
@@ -48,7 +50,7 @@
 		entry: 'Tap the point inside the area where the robot drives in from the dock. It drives there straight, forward only.',
 		path: 'A pathway joins two areas, or the dock and an area. Tap its start, the bends and its end; ends just short of an area are carried in. Press Finish when done.',
 		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
-		none: 'Tap an area to select it. Drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
+		none: 'Tap an area to select it. Untick “Lock edges” to move points: drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
 	};
 
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
@@ -198,7 +200,7 @@
 		if (plan) schedule();
 	}
 	function redrawShape() {
-		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[]);
+		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[], locked);
 	}
 	function opts() {
 		return {
@@ -241,6 +243,7 @@
 		{ k: 'lanes', label: 'Straight lanes' },
 		{ k: 'zones', label: 'Spin zones' },
 		{ k: 'twostep', label: 'Two-step' },
+		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
 	let preview = $state.raw<{ name: string; parts: number; corridors: number; zones: number }[]>([]);
@@ -281,19 +284,15 @@
 		const f = new LocalFrame(all);
 		frame = f;
 		if (p.mode === 'corners') {
-			// preview only: where the parts, spin corridors and corner spin zones go
+			// how each area is split: parts, spin corridors and corner spin zones
 			const hw = DEFAULTS.width / 2,
 				sp = DEFAULTS.width - p.overlap * IN;
 			const inRun = areas.filter((a) => runIds.includes(a.id));
-			const plans = inRun.map((a) => corridorPlan(inset(shapeRings(a.outer.map(f.toXY), a.holes.map((h) => h.map(f.toXY))), p.margin * IN), sp, hw, 2 * hw + 2 * sp, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid)));
-			preview = plans.map((c, i) => ({ name: inRun[i].name, parts: c.parts.length, corridors: c.corridors.length, zones: c.zones.length }));
-			mv?.drawPreview(plans, f, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid));
-			mv?.drawBot(null, 0, null, 0, 0, 0);
-			fx?.set([], null);
-			fx?.draw(0, 1);
-			return;
-		}
-		preview = [];
+			preview = inRun.map((a) => {
+				const c = corridorPlan(inset(shapeRings(a.outer.map(f.toXY), a.holes.map((h) => h.map(f.toXY))), p.margin * IN), sp, hw, 2 * hw + 2 * sp, spinRadius(DEFAULTS.machineLen, DEFAULTS.machineWid));
+				return { name: a.name, parts: c.parts.length, corridors: c.corridors.length, zones: c.zones.length };
+			});
+		} else preview = [];
 		let r: RunResult;
 		try {
 			r = runMode(f, areas, p.mode);
@@ -785,6 +784,9 @@
 		<div class="row">
 			<button class:on={tool === 'throw'} onclick={() => setTool('throw')} disabled={!active}>Throw edges</button>
 		</div>
+		<label class="check"
+			><input type="checkbox" bind:checked={locked} onchange={redrawShape} /> Lock edges, pathways and dock (untick to move their points)</label
+		>
 		<div class="row">
 			<button onclick={finish} disabled={draft.length < minDraft}>Finish</button>
 			<button onclick={undoPoint} disabled={!draft.length}>Undo point</button>
@@ -864,11 +866,11 @@
 				<b>Ideal (reference)</b><span>Plain back-and-forth lanes like Yarbo's own planner, spinning 90° and backing up a little anywhere, as if it never got stuck. The other patterns are measured against it. Spins on snow are orange.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'corners'} class:on={p.mode === 'corners'} onclick={() => setParam('mode', 'corners')}>
-				<b>Fewest spin zones (preview)</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Green: making room first. Red: the lanes between the corridors.</span>
+				<b>Fewest spin zones</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Green: making room first. Red: the lanes between the corridors.</span>
 			</button>
 		</div>
 		{#if p.mode === 'corners'}
-			<p class="hint">Preview: green is what it plows first to make room, forward only: the spin zones (filled circles) carved at the corners, three passes along each spin corridor (light green band), and the outer lane of each part linking its corridors. Red are the lanes then plowed between the corridors. Dashed outlines are the parts; the arrow is the lane direction.</p>
+			<p class="hint">Green is plowed first, forward only, to make room: the outer lanes of each part (they link its corridors and clear the corner spin zones) and three passes along each spin corridor. Red are the lanes then plowed between the corridors. Where a corridor can't be reached, the lanes run on through it to the edge and back out. Green shows with the spin zones checkbox, red with the plow lines.</p>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
 		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>

@@ -79,7 +79,7 @@ export class MapView {
 		return this.L.divIcon({ className: cls, iconSize: [s, s] });
 	}
 
-	drawShape(S: SiteState, tool: Tool, draft: LL[]) {
+	drawShape(S: SiteState, tool: Tool, draft: LL[], locked = false) {
 		const { L, h } = this;
 		this.gShape.clearLayers();
 		if (!this.dragging) this.gEdit.clearLayers();
@@ -109,7 +109,7 @@ export class MapView {
 			a.holes.forEach((hole, hi) => {
 				L.polygon(hole, { color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.25 })
 					.addTo(this.gShape)
-					.on('contextmenu', () => on && h.holeDeleted(hi));
+					.on('contextmenu', () => on && !locked && h.holeDeleted(hi));
 			});
 		}
 		// pathways
@@ -119,7 +119,8 @@ export class MapView {
 			L.polyline(pth.pts, { color: '#ffd166', weight: 2, opacity: 0.9 }).bindTooltip(pth.name, { sticky: true }).addTo(this.gShape);
 		}
 		if (this.dragging) return;
-		if (!tool && active) {
+		// locked: the points can't be dragged by mistake
+		if (!tool && active && !locked) {
 			[active.outer, ...active.holes].forEach((arr, k) => {
 				const poly = k - 1;
 				if (arr.length < 3) return;
@@ -144,7 +145,7 @@ export class MapView {
 				});
 			});
 		}
-		if (!tool)
+		if (!tool && !locked)
 			for (const pth of S.paths)
 				pth.pts.forEach((p, i) => {
 					const m = L.marker(p, { icon: this.icon('pvtx', 14), draggable: true }).addTo(this.gEdit);
@@ -170,7 +171,7 @@ export class MapView {
 			);
 		}
 		if (S.dock) {
-			const dm = L.marker(S.dock, { icon: this.icon('dock', 22), draggable: true, zIndexOffset: 1000 }).addTo(this.gEdit);
+			const dm = L.marker(S.dock, { icon: this.icon('dock', 22), draggable: !locked, zIndexOffset: 1000 }).addTo(this.gEdit);
 			dm.bindTooltip('Dock');
 			// the marker would swallow the tap, so a pathway can start on the dock
 			const dock = S.dock;
@@ -223,9 +224,9 @@ export class MapView {
 		const ll = (pts: Pt[]) => pts.map(F.toLL);
 		for (const st of r.steps) {
 			if (st.kind === 'plow')
-				L.polyline(ll(st.pts), { color: st.warn ? C.bad : st.zone ? C.zone : C.plow, weight: 5, opacity: 0.9 })
+				L.polyline(ll(st.pts), { color: st.warn ? C.bad : st.tint === 'green' ? '#3ddc97' : st.tint === 'red' ? '#ff3b4e' : st.zone ? C.zone : C.plow, weight: 5, opacity: 0.9 })
 					.bindTooltip(st.label + (st.chute ? `, chute ${st.chute}` : ''))
-					.addTo(st.zone ? this.gZone : this.gPath);
+					.addTo(st.zone || st.tint === 'green' ? this.gZone : this.gPath);
 			else if (st.kind === 'transit') L.polyline(ll(st.pts), { color: C.tr, weight: 2, opacity: 0.8, interactive: false }).addTo(this.gPath);
 			else if (st.kind === 'pivot' && !st.hub)
 				L.circleMarker(F.toLL(st.at!), { radius: 5, color: st.ok ? C.ice : st.free ? C.risk : C.bad, weight: 2, fillOpacity: st.ok ? 0.2 : 0.6 })
