@@ -850,7 +850,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		lapRings = roundedRing(rings0, cK, 0.02).map((r) => lapRing(r, 0.02));
 		if (!lapRings.length) nLaps = 0;
 	}
-	const band = nLaps * s;
+	// Fewest spin zones: the corridors and zones go right to the edges, so no band is kept back; the
+	// laps at the end only tidy up what's left
+	const band = P.mode === 'corners' ? 0 : nLaps * s;
 	/** how far the passes stop short of the edges: the margin, plus the band left for the edge laps */
 	const M = P.margin + band;
 	const reach = (p: Pt, d: Pt) => Math.max(0, rayHit(p, d, A).t - M);
@@ -3488,7 +3490,10 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 	if (ideal) idealRun();
 	else if (corners) {
+		// the drive in and the turning pad: part of getting out to the first spin zone
+		const n0 = raw.length;
 		for (const nd of order) pass(nd, false);
+		for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = 'green';
 		cornersRun();
 	} else if (lanesMode) {
 		// a pass whose spin spot isn't cleared yet waits until it is
