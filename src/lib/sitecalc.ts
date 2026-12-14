@@ -1,6 +1,6 @@
 // What a saved layout plans with, shared by the page and the overnight search script, so both
 // plan exactly the same thing and agree on when a search result still fits the layout.
-import { DEFAULTS, FT, IN, type PlanOptions } from './planner';
+import { DEFAULTS, FT, IN, type PlanOptions, type Pt } from './planner';
 import { LocalFrame, type LL } from './geo';
 import { PDEF, type Params, type SiteState } from './store';
 import type { OptInput } from './optimise';
@@ -59,5 +59,36 @@ export function planInput(S: SiteState): OptInput | null {
 		runIds: runIdsOf(S),
 		opts: optsOf(p),
 		full: { radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
+	};
+}
+
+/** a short fingerprint of optSigOf, so a search result can say which layout it fits without
+ *  carrying the layout's map position */
+export function sigHash(sig: string): string {
+	let a = 0x811c9dc5,
+		b = 0x01000193 ^ 0x5bd1e995;
+	for (let i = 0; i < sig.length; i++) {
+		const c = sig.charCodeAt(i);
+		a = Math.imul(a ^ c, 0x01000193);
+		b = Math.imul(b ^ c, 0x5bd1e995) ^ (b >>> 15);
+	}
+	return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
+}
+
+/** what "Search overnight" sends: the plan input in metres from an arbitrary local origin, with no
+ *  latitude or longitude, plus the layout's fingerprint */
+export function searchInput(S: SiteState): { v: 1; sig: string; input: OptInput } | null {
+	const inp = planInput(S);
+	if (!inp) return null;
+	const r = (q: Pt): Pt => [Math.round(q[0] * 1e4) / 1e4, Math.round(q[1] * 1e4) / 1e4];
+	return {
+		v: 1,
+		sig: sigHash(optSigOf(S)),
+		input: {
+			...inp,
+			areas: inp.areas.map((a) => ({ ...a, outer: a.outer.map(r), holes: a.holes.map((h) => h.map(r)) })),
+			paths: inp.paths.map((x) => ({ ...x, pts: x.pts.map(r) })),
+			dock: inp.dock && r(inp.dock)
+		}
 	};
 }

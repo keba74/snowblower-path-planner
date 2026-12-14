@@ -4,7 +4,7 @@
 	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { describe as describeOpt } from '../lib/optimise';
-	import { optsOf, optSigOf, planInput } from '../lib/sitecalc';
+	import { optsOf, optSigOf, planInput, searchInput, sigHash } from '../lib/sitecalc';
 	import { corridorPlan, type CorridorPlan } from '../lib/cells';
 	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
@@ -297,8 +297,9 @@
 	let overnightMsg = $state('');
 	/** copy the layout for the search page; the link itself opens that page */
 	function copyForSearch() {
-		const { opt: _o, ...params } = $state.snapshot(S.params);
-		const text = JSON.stringify({ ...($state.snapshot(S) as SiteState), params });
+		const si = searchInput($state.snapshot(S) as SiteState);
+		if (!si) return;
+		const text = JSON.stringify(si);
 		io = text;
 		navigator.clipboard?.writeText(text).then(
 			() => (overnightMsg = 'Layout copied. On the GitHub page tap “Run workflow”, paste it into Layout and tap the green “Run workflow”. Come back in a few hours and tap “Load overnight result”.'),
@@ -313,7 +314,7 @@
 			const res = await r.json();
 			if (!res?.opt?.areaOpts) throw new Error('not a search result');
 			const when = res.updated ? new Date(res.updated).toLocaleString() : 'unknown time';
-			if (res.sig !== optSig) {
+			if (res.sig !== sigHash(optSig)) {
 				overnightMsg = `The overnight result (saved ${when}) is for a different layout or different settings, so it wasn't loaded. Search again with this layout, or put back the settings it was run with.`;
 				return;
 			}

@@ -9,9 +9,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildRun } from '../src/lib/run';
-import { optimise, describe, type AreaOpts } from '../src/lib/optimise';
+import { optimise, describe, type AreaOpts, type OptInput } from '../src/lib/optimise';
 import { normalise } from '../src/lib/store';
-import { optSigOf, planInput } from '../src/lib/sitecalc';
+import { searchInput } from '../src/lib/sitecalc';
 import type { PlanOptions } from '../src/lib/planner';
 
 const args = process.argv.slice(2);
@@ -35,14 +35,16 @@ let raw = fs.readFileSync(file, 'utf8').trim();
 if (raw.startsWith('"')) raw = JSON.parse(raw);
 let parsed = JSON.parse(raw);
 if (parsed.data && parsed.data.areas) parsed = parsed.data;
-const S = normalise(parsed);
-const inp = planInput(S);
-if (!inp) {
+// the page sends searchInput() (metres, no map position); a saved layout works too
+const si = parsed.v === 1 && parsed.input ? parsed : searchInput(normalise(parsed));
+if (!si) {
 	console.error('The layout needs at least one area and a dock.');
 	process.exit(1);
 }
-const sig = optSigOf(S);
-console.log(`Layout: ${S.areas.length} areas, run of ${inp.runIds.length}. Searching for ${minutes} minutes.`);
+const inp: OptInput = si.input;
+const sig: string = si.sig;
+const nameOf = (id: string) => inp.areas.find((a) => a.id === id)?.name ?? id;
+console.log(`Layout: ${inp.areas.length} areas, run of ${inp.runIds.length}. Searching for ${minutes} minutes.`);
 
 type Ev = { effort: number; over: number; score: number; coverage: number; cov: Map<string, number>; bad: number };
 const evalRun = (ao: AreaOpts): Ev | null => {
@@ -68,7 +70,7 @@ const save = (note: string) => {
 		updated: new Date().toISOString(),
 		minutes: +((Date.now() - t0) / 60000).toFixed(1),
 		note,
-		areas: Object.fromEntries(Object.entries(cur).map(([id, o]) => [S.areas.find((a) => a.id === id)?.name ?? id, describe(o)])),
+		areas: Object.fromEntries(Object.entries(cur).map(([id, o]) => [nameOf(id), describe(o)])),
 		opt: { sig, areaOpts: cur, effort: best.effort, over: best.over, coverage: best.coverage, start: { effort: start.effort, over: start.over, coverage: start.coverage } }
 	};
 	fs.mkdirSync(path.dirname(outFile), { recursive: true });
@@ -84,7 +86,7 @@ const save = (note: string) => {
 	start = evalRun({});
 	best = evalRun(cur);
 	console.log(`${stamp()}: patterns done. Straight lanes ${start?.effort.toFixed(0)} m, best ${best?.effort.toFixed(0)} m.`);
-	for (const [id, o] of Object.entries(cur)) console.log(`  ${S.areas.find((a) => a.id === id)?.name}: ${describe(o)}`);
+	for (const [id, o] of Object.entries(cur)) console.log(`  ${nameOf(id)}: ${describe(o)}`);
 	save('Best mix of the patterns');
 }
 if (!best) process.exit(0);
@@ -103,7 +105,7 @@ outer: for (const o of tries)
 		const t1 = Date.now();
 		const ao = { ...cur, [id]: o };
 		const r = evalRun(ao);
-		const name = S.areas.find((a) => a.id === id)?.name;
+		const name = nameOf(id);
 		const ok = r && r.bad === 0 && (r.cov.get(id) ?? 0) >= floor.get(id)!;
 		console.log(`${stamp()}: ${name}: free search beam ${o.beam}${o.strip ? `, strips of ${o.strip}` : ''}, try ${o.seed}: ${r ? `${r.effort.toFixed(0)} m, ${((r.cov.get(id) ?? 0) * 100).toFixed(1)}%` : 'failed'} (${((Date.now() - t1) / 1000).toFixed(0)} s)${ok && r!.score < best!.score ? '  <- new best' : ''}`);
 		if (ok && r!.score < best!.score) {
