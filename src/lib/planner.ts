@@ -53,6 +53,9 @@ export interface PlanOptions {
 	edgeLaps?: number;
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
+	/** Straight lanes: at the end of a run with snow on both sides, plow a fork forward to make room to
+	 * spin, instead of backing out the whole run (when that's cheaper). */
+	forkPads?: boolean;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -2137,7 +2140,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		return c;
 	}
 	let pose = { p: entry, h: h0 };
-	let skipped = 0;
+	let skipped = 0,
+		forks = 0;
+	const FORK_MIN = Number(process.env.FM ?? 4);
 	let lastPlow: Pt[] | null = null;
 	const syncPose = () => {
 		pose = poseAfter(raw.length ? raw : seq.slice(-1), pose.p, pose.h);
@@ -2502,6 +2507,104 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		lastPlow = slice(nd.pts, 0, dEnd);
 		curNode = nd;
 		curD = dEnd;
+		syncPose();
+		if (P.forkPads && !second && nd.kind === 'lane' && nd.label.startsWith('Lane')) forkPad(lastPlow);
+	}
+	/**
+	 * At the end of a run with snow on both sides: rather than back out the whole run, plow a fork
+	 * forward. Back up a little along its own track, plow a curve off to one side, back along it, the
+	 * same to the other side and a little further back, until there is room to spin. Only when backing
+	 * out would cost more than the fork is likely to.
+	 */
+	function forkPad(track: Pt[]) {
+		const L = polyLen(track);
+		if (L < 1.5) return;
+		const room = () => {
+			for (let d = 0; d <= Math.min(2.5, L); d += 0.1) if (spinIn(pointAt(track, L - d).p)) return true;
+			return false;
+		};
+		if (room()) return;
+		const esc = escape();
+		const backCost = esc ? costOf(esc.out, pose.h) : Infinity;
+		if (backCost < FORK_MIN) {
+			if (process.env.DBGF) console.log('FORKSKIP', L.toFixed(1), backCost.toFixed(1), !!esc);
+			return;
+		}
+		const Rf = Math.min(R, P.zoneRadius ?? R);
+		const tip = pointAt(track, L);
+		// The fork only pays when it is where the next run starts: the lane beside this one, plowed back
+		// from the fork. Otherwise it would have to drive back over this run anyway.
+		const beside = (sg: number, d: number) => {
+			const t = pointAt(track, L - d);
+			return add(t.p, mul(left(dir(t.h)), sg * s));
+		};
+		const nb = [1, -1].filter((sg) => {
+			const a = beside(sg, Math.min(3, L - 0.2)),
+				b = beside(sg, 0.2);
+			return inside(a, A) && inside(b, A) && !!freshRange([a, b]);
+		});
+		if (!nb.length) return;
+		const roomNext = () => {
+			for (let d = 0.2; d <= Math.min(2.5, L); d += 0.1) for (const sg of nb) if (spinIn(beside(sg, d))) return true;
+			return false;
+		};
+		const sides = [nb[0], -nb[0]];
+		// worked out first without driving it: only if the fork really makes room, for less than backing out
+		const prong = (b: number, side: number) => {
+			const J = pointAt(track, L - b);
+			const full = arc(J.p, J.h, side * 1.2, Rf);
+			let cut = 1;
+			while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M) cut++;
+			const ap = full.slice(0, cut);
+			return ap.length < 2 || polyLen(ap) < 0.4 || !freshRange(ap) ? null : ap;
+		};
+		const plan: { b: number; side: number }[] = [];
+		E.gen++;
+		Ef.gen++;
+		let ok = false;
+		const done = () => room() && roomNext();
+		for (const b of [0.6, 1.2, 1.8, 2.4, 3.0, 3.6, 4.2]) {
+			if (ok || b > L - 0.3) break;
+			for (const side of sides) {
+				if ((ok = done())) break;
+				const ap = prong(b, side);
+				if (!ap) continue;
+				stamp(E, ap, hw - 0.5 * E.cell, 1, true);
+				stamp(Ef, ap, hw, 1, true);
+				plan.push({ b, side });
+			}
+			ok = ok || done();
+		}
+		let cost = 0;
+		if (ok) {
+			// the backing up it takes: along each prong, and along its own track to where they start
+			let at0 = L;
+			for (const x of plan) {
+				const ap = prong(x.b, x.side);
+				cost += (ap ? polyLen(ap) : 0) + Math.abs(at0 - (L - x.b));
+				at0 = L - x.b;
+			}
+		}
+		E.gen++;
+		Ef.gen++;
+		if (!ok || !plan.length || cost > backCost - 1) return;
+		let at = L;
+		const n0 = raw.length;
+		for (const x of plan) {
+			const ap = prong(x.b, x.side);
+			if (!ap) continue;
+			if (at > L - x.b + 0.02) move('reverse', slice(track, L - x.b, at).reverse(), 'Back up along its own track to start the fork');
+			else if (at < L - x.b - 0.02) move('transit', slice(track, at, L - x.b), 'Drive on over cleared ground');
+			syncPose();
+			const pl = plowFresh(ap, 'Fork to make room to spin', false, false, false);
+			if (pl) move('reverse', slice(ap, 0, pl.d1).reverse(), 'Back up along the fork just plowed');
+			at = L - x.b;
+			syncPose();
+		}
+		if (raw.length > n0) forks++;
+		if (process.env.DBGF) console.log('FORK', L.toFixed(1), backCost.toFixed(1), raw.length - n0, room(), tip.p.map((v) => v.toFixed(1)).join(','), edgeDist(tip.p).toFixed(2));
+		// it's on its own track now: backing out from here, if it must, is along that track
+		lastPlow = slice(track, 0, at);
 		syncPose();
 	}
 	function goHome() {
