@@ -55,12 +55,16 @@ export interface PlanOptions {
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
+	/** Trident turns: the old turning pad at the entry instead of a trident at the end of the drive in */
+	entryPad?: boolean;
 	/** free search: which try this is (0: no randomness) */
 	seed?: number;
 	/** free search: how many tries */
 	freeTries?: number;
 	/** free search: how many part-made routes it keeps going at once */
 	beam?: number;
+	/** free search: plan strips of this many side-by-side passes at a time (0: single passes) */
+	strip?: number;
 	/** trident turns: a spine between throw lines on two sides (default on) */
 	spine?: boolean;
 	/** internal: the spine's middle line, found by findSpine */
@@ -862,7 +866,7 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const sp = findSpine({ outer: area.outer, holes: area.holes ?? [] }, new Set(area.throwEdges ?? []), P0.width - P0.overlap, P0.width / 2, P0.margin);
 			if (sp) {
 				const rs = planOne(area, entry, { ...opts, laneDir: sp.th, spineLine: sp.line }, dock);
-				if (!('error' in rs) && rs.stats.coverage >= 0.9) return rs;
+				if (!('error' in rs) && rs.stats.coverage >= 0.95) return rs;
 			}
 		}
 		let r = planOne(area, entry, opts, dock);
@@ -875,9 +879,11 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					(x): x is PlanResult => !('error' in x)
 				);
 			const rs = tries(opts, r);
+			// and with the old turning pad at the entry, where the trident at the end of the drive in leaves parts it can't get to
+			if (!opts.entryPad) rs.push(...tries({ ...opts, entryPad: true }));
 			// tridents only where they beat backing out, unless that leaves snow it can't get to: then a
 			// trident at every lane end that needs one
-			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }));
+			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }), ...(opts.entryPad ? [] : tries({ ...opts, padAlways: true, entryPad: true })));
 			if (rs.length) {
 				const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
 				const covMax = Math.max(...rs.map((x) => x.stats.coverage));
@@ -929,6 +935,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const freeMode = P.mode === 'free';
 	/** Trident turns: back-and-forth lanes like the ideal, with a fork plowed at each lane end to turn in */
 	const trident = P.mode === 'trident';
+	/** Trident turns without a turning pad: plow straight in and make a trident at the end of the drive in */
+	const noPad = trident && !P.entryPad;
 	/** Two-step: spin zones first, then lanes in the order that drives least over cleared ground */
 	const twoStep = P.mode === 'twostep';
 	/** Ideal reference: plain back-and-forth lanes, turning 90° anywhere as if it never got stuck */
@@ -1566,7 +1574,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	}
 	// Optimized lanes: two short widening passes beside the entry spine make a spin spot for much
 	// less driving than a fan of pad ribs, where they fit.
-	if (laneLike) {
+	// (Trident turns: no turning pad; it plows straight in and turns with a trident at the end)
+	if (laneLike && !noPad) {
 		const sp = entrySpine!;
 		const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
 		const from = Math.min(0.5, sp.len / 4);
@@ -1586,7 +1595,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 	}
 	// Widen the start until there is room to spin: try gentle pad ribs, longer each time.
-	for (const [Lp, angDeg] of hubD >= 0 ? [] : [
+	for (const [Lp, angDeg] of hubD >= 0 || noPad ? [] : [
 		[P.pad, 30],
 		[P.pad * 1.5, 30],
 		[P.pad * 1.5, 45],
@@ -1605,7 +1614,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			break;
 		}
 	}
-	if (hubD < 0)
+	if (hubD < 0 && !noPad)
 		warnings.push('There is no room to spin near the entry, so new spines and corridors can only branch off the entry spine on gentle curves. Try a bigger turning pad or a smaller curve radius.');
 	const roots: PNode[] = [];
 	const used = new Set<string>();
@@ -1617,7 +1626,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let added = 0;
 	// Fewest spin zones: the entry spine widened into a corridor, so it can turn anywhere along it
 	// onto the lanes and outer lanes that cross it
-	if (corners && hubD >= 0 && entrySpine) commit(() => corridorSides(entrySpine!));
+	if (corners && !noPad && hubD >= 0 && entrySpine) commit(() => corridorSides(entrySpine!));
 	if ((P.mode === 'zones' || twoStep) && hubD >= 0) zonesSkeleton(rot - Math.PI / 2);
 	else if (P.mode === 'lanes' && hubD >= 0) {
 		// a corridor straight across through the turning pad, lanes off it both ways...
@@ -2666,7 +2675,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	 * same to the other side and a little further back, until there is room to spin. Only when backing
 	 * out would cost more than the fork is likely to.
 	 */
-	function forkPad(track: Pt[]) {
+	function forkPad(track: Pt[], force = false) {
 		const L = polyLen(track);
 		if (L < 1.5) return;
 		const room = () => {
@@ -2815,7 +2824,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					best = { plan, cost, d, sg, score: cost / k };
 				}
 		}
-		if (!best || best.score > FORK_MAX || (!P.padAlways && best.cost >= backCost)) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
 		let at = L,
@@ -3566,6 +3575,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// wherever it has spun already
 		const spots: Pt[] = [hub];
 		if (entrySpine) for (let d = 0; d <= entrySpine.len; d += 0.3) spots.push(pointAt(entrySpine.pts, d).p);
+		// room a trident made before this (Trident turns: at the end of the drive in)
+		spots.push(...forkSpots.splice(0));
 		// how to get to a drive: straight there over cleared ground, or from a spot it can spin on on
 		// the drive's line, behind it (plowing the snow on the way) or partway along it (plowing on from
 		// there and leaving the stretch behind for later, the other way). A spot up to half a pass to
@@ -4069,7 +4080,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				forks = !!P.seed && rnd() < 0.5;
 			const Q = inset(rings0, M);
 			let pool: Pt[][] = [];
-			for (let d = 0; d < 180; d += 15) for (const line of laneSegs(Q, ((d + off) * Math.PI) / 180, s, hw)) for (const [a, b] of line) if (len(sub(b, a)) > 0.6) pool.push([a, b]);
+			/** each pass's direction (index) and across position, for the strips */
+			const meta = new Map<Pt[], { di: number; v: number }>();
+			for (let d = 0, di = 0; d < 180; d += 15, di++) {
+				const th = ((d + off) * Math.PI) / 180,
+					nn: Pt = [-Math.sin(th), Math.cos(th)];
+				for (const line of laneSegs(Q, th, s, hw))
+					for (const [a, b] of line)
+						if (len(sub(b, a)) > 0.6) {
+							const q: Pt[] = [a, b];
+							pool.push(q);
+							meta.set(q, { di, v: dot2(mul(add(a, b), 0.5), nn) });
+						}
+			}
 			let lastU: Pt | null = null;
 			type C = { q: Pt[]; fresh: number; key: number };
 			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number };
@@ -4124,6 +4147,45 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 				return out.sort((x, y) => x.eff - y.eff).slice(0, k);
 			};
+			/** Strips: in each direction, the pass with snow nearest to where it is, and the next few beside it */
+			const B = P.strip ?? 4;
+			const strips = (): Pt[][][] => {
+				syncPose();
+				const live0 = pool.filter((q) => {
+					const fr = freshRange(q);
+					return fr && fr[1] - fr[0] >= 0.4;
+				});
+				const out: Pt[][][] = [];
+				const dis = [...new Set(live0.map((q) => meta.get(q)!.di))];
+				for (const di of dis) {
+					const ls = live0.filter((q) => meta.get(q)!.di === di).sort((x, y) => meta.get(x)!.v - meta.get(y)!.v);
+					const near = (q: Pt[]) => Math.min(len(sub(q[0], pose.p)), len(sub(q[1], pose.p)));
+					const i0 = ls.reduce((bi, q, i) => (near(q) < near(ls[bi]) ? i : bi), 0);
+					for (const sg of [1, -1]) {
+						const st: Pt[][] = [];
+						for (let i = i0; i >= 0 && i < ls.length && st.length < B; i += sg) st.push(ls[i]);
+						if (st.length) out.push(st);
+					}
+				}
+				return out;
+			};
+			/** run a strip, pass by pass, each from whichever end it gets to more cheaply; false if none could be */
+			const runStrip = (st: Pt[][]): boolean => {
+				let any = false;
+				for (const q of st) {
+					syncPose();
+					const opts2 = [q, q.slice().reverse()].filter((x) => freshRange(x));
+					let best: { q: Pt[]; r: NonNullable<ReturnType<typeof reach>> } | null = null;
+					for (const x of opts2) {
+						const r = reach(x, R, true) ?? reach(x, R);
+						if (r && (!best || r.cost < best.r.cost)) best = { q: x, r };
+					}
+					if (!best) continue;
+					take({ c: { q: best.q, fresh: 0, key: 0 }, r: best.r, eff: 0 });
+					any = true;
+				}
+				return any;
+			};
 			const take = (pick: Pick) => {
 				apply(pick.r.steps);
 				for (const st of pick.r.steps) if (st.kind === 'pivot') spots.push(st.at!);
@@ -4177,6 +4239,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const next: Snap[] = [];
 				for (const b of beam) {
 					restore(b);
+					if (P.strip) {
+						const sts = strips();
+						let n = 0;
+						for (const st of sts) {
+							restore(b);
+							if (!runStrip(st)) continue;
+							next.push(snap());
+							n++;
+						}
+						if (!n) done.push(b);
+						continue;
+					}
 					const opts = options(K);
 					// nothing more it can get to: a finished route
 					if (!opts.length) {
@@ -4229,6 +4303,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (stuck) warnings.push(`${stuck} of the planned drives can't be reached over cleared ground without spinning on snow, so they are left out.`);
 		// back to the turning pad over cleared ground: the tree of spines doesn't know where it is
 		syncPose();
+		// (no turning pad: onto the drive in, facing in, wherever along it it can get to)
+		if (hubD < 0 && entrySpine) {
+			for (let d = entrySpine.len; d >= 0; d -= 0.25) {
+				const q = pointAt(entrySpine.pts, d);
+				const nv = navPlan(q.p, q.h, 25);
+				if (!nv) continue;
+				apply(nv.steps);
+				curNode = entrySpine;
+				curD = d;
+				break;
+			}
+		}
 		if (hubD >= 0 && len(sub(pose.p, hub)) > 0.05) {
 			const nv = navPlan(hub, h0, 25);
 			if (nv) apply(nv.steps);
@@ -4244,8 +4330,26 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	else if (corners) {
 		// the drive in and the turning pad: part of getting out to the first spin zone
 		const n0 = raw.length;
-		for (const nd of order) pass(nd, false);
+		// (Trident turns: the drive in is plowed and left for the trident at its end, not backed out of)
+		const es = entrySpine as PNode | null;
+		for (const nd of order) {
+			if (noPad && nd === es) {
+				plowFresh(nd.pts, nd.label, false, false, false);
+				curNode = nd;
+				curD = nd.len;
+			} else pass(nd, false);
+		}
 		if (!trident && !freeMode) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = 'green';
+		// Trident turns: a trident at the end of the drive in, to turn there instead of backing out
+		if (noPad && entrySpine) {
+			syncPose();
+			const last = raw[raw.length - 1];
+			if (last && last.kind === 'plow') {
+				lastPlow = last.pts;
+				forkPad(last.pts, true);
+				syncPose();
+			}
+		}
 		cornersRun();
 	} else if (lanesMode) {
 		// a pass whose spin spot isn't cleared yet waits until it is
@@ -4468,6 +4572,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	if (unA > 0.5)
 		warnings.push(`About ${Math.round(unA / (FT * FT))} sq ft is not reached (red). Thin slivers along edges are normal; big patches need a looser curve limit, another entry point, or spin corridors.`);
 
+	// no turning pad (Trident turns): by the end, the first spot along the drive in with room to spin
+	// serves as one, for the way on to the next area
+	if (hubD < 0 && noPad && entrySpine) {
+		const es = entrySpine as PNode;
+		for (let d = halfFoot; d <= es.len; d += 0.1) {
+			const q = pointAt(es.pts, d).p;
+			if (spinOK(G, q, halfFoot + 0.5 * G.cell)) {
+				hub = q;
+				hubD = d;
+				break;
+			}
+		}
+	}
 	return {
 		steps: seq,
 		grid: G,
