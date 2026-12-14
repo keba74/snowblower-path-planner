@@ -598,6 +598,13 @@
 	function importSaves() {
 		try {
 			const arr = JSON.parse(io);
+			// one layout (from "Show current layout"): open it
+			if (!Array.isArray(arr) && arr && (Array.isArray(arr.areas) || Array.isArray(arr.outer))) {
+				S = normalise(arr);
+				changed();
+				hint = 'Layout loaded.';
+				return;
+			}
 			if (!Array.isArray(arr)) throw new Error('not a list');
 			const l = listSites();
 			for (const s of arr)
@@ -1113,7 +1120,7 @@
 			<button onclick={exportGeo} disabled={!result?.steps.length}>Path as GeoJSON</button>
 			<button onclick={passList} disabled={!result?.steps.length}>Pass list</button>
 		</div>
-		<textarea bind:value={io} placeholder="Exports appear here. Paste a saves export here, then press Import saves."></textarea>
+		<textarea bind:value={io} placeholder="Exports appear here. Paste a saves export or a layout here, then press Import saves."></textarea>
 
 		<h2>Assumptions</h2>
 		<p class="assume">
