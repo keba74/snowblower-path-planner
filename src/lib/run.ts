@@ -148,7 +148,9 @@ export function buildRun(
 	dock: Pt | null,
 	runAreaIds: string[],
 	opts: Partial<PlanOptions>,
-	full: Required<Pick<PlanOptions, 'radius' | 'width' | 'throwDist' | 'machineLen' | 'machineWid'>>
+	full: Required<Pick<PlanOptions, 'radius' | 'width' | 'throwDist' | 'machineLen' | 'machineWid'>>,
+	/** per-area plan settings on top of opts (the optimiser's choices), by area id */
+	areaOpts: Record<string, Partial<PlanOptions>> = {}
 ): RunResult {
 	const warnings: string[] = [];
 	const byId = new Map(areas.map((a) => [a.id, a]));
@@ -257,7 +259,8 @@ export function buildRun(
 		let pathPts = f.pts;
 		const entry = pathPts[pathPts.length - 1],
 			h = headingAtEnd(pathPts);
-		let res = plan(area, entry, { ...opts, entryHeading: h }, null);
+		const ao = { ...opts, ...(areaOpts[id] ?? {}) };
+		let res = plan(area, entry, { ...ao, entryHeading: h }, null);
 		// Too little room straight ahead (a small area, or a pathway aimed at a near edge):
 		// curve the end of the pathway toward open ground, as gently as fits.
 		if ('error' in res && res.error.startsWith('Driving straight in')) {
@@ -269,7 +272,7 @@ export function buildRun(
 						a = arc(entry, h, th, Rr);
 					if (!a.every((q) => inside(q, area))) continue;
 					if (tries++ > 10) break bend;
-					const r2 = plan(area, a[a.length - 1], { ...opts, entryHeading: h + th }, null);
+					const r2 = plan(area, a[a.length - 1], { ...ao, entryHeading: h + th }, null);
 					if ('error' in r2) continue;
 					res = r2;
 					pathPts = pathPts.concat(a.slice(1));

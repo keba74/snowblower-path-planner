@@ -1,8 +1,20 @@
 import type { LL } from './geo';
-import type { Mode } from './planner';
+import type { Mode, PlanOptions } from './planner';
+
+/** What the optimiser found: per-area plan settings, for the layout and settings it was run on */
+export interface OptResult {
+	sig: string;
+	areaOpts: Record<string, Partial<PlanOptions>>;
+	effort: number;
+	over: number;
+	coverage: number;
+	start: { effort: number; over: number; coverage: number };
+}
 
 export interface Params {
-	mode: Mode;
+	/** 'best': the optimiser's choices, area by area */
+	mode: Mode | 'best';
+	opt?: OptResult;
 	overlap: number; // in
 	radius: number; // ft
 	pad: number; // ft
