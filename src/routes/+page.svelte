@@ -215,6 +215,7 @@
 			extra: p.extra,
 			spinFallback: p.spinFallback,
 			allow90: p.allow90 ?? false,
+			padAlways: p.padAlways ?? false,
 			edgeLaps: p.edgeLaps ?? 0,
 			zoneAccess: p.zoneAccess ?? 'lane',
 			zoneRadius: (p.zoneRadius ?? 10) * FT
@@ -891,7 +892,10 @@
 			</button>
 		</div>
 		{#if p.mode === 'trident'}
-			<p class="hint">The prongs use the "Tightest curve while carving spin zones" slider below. A spin needs a cleared circle about 1.6 m across, so each trident reaches about three lanes wide. Where it can't fit one (against an edge or a point) it backs out instead. Parts it can't get into without spinning on snow are left for the edge laps.</p>
+			<p class="hint">The prongs use the "Tightest curve while carving spin zones" slider below. A spin needs a cleared circle about 1.6 m across, so each trident reaches about three lanes wide. After the last prong it spins in the trident and drives forward into the next lane. Where backing up a short way to cleared ground is cheaper than a trident, it does that instead, unless you tick the box below.</p>
+			<label class="check"
+				><input type="checkbox" checked={p.padAlways ?? false} onchange={(e) => setParam('padAlways', (e.currentTarget as HTMLInputElement).checked)} /> Trident at every lane end that needs one (uses more battery)</label
+			>
 		{/if}
 		{#if p.mode === 'corners'}
 			<p class="hint">Green comes first, one corridor at a time: one drive out to a corner, back-and-forth curves there to carve the spin zone, then the corridor across to its partner zone (carved the same way where it ends), three passes wide. Then the same at the other end. Red are the lanes, end to end, spinning in the cleared corridors. Where a zone won't fit (a pointed corner) or can't be reached, the lanes there run on to the edge and back out.</p>

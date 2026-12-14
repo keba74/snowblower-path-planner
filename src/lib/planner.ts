@@ -53,6 +53,8 @@ export interface PlanOptions {
 	edgeLaps?: number;
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
+	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
+	padAlways?: boolean;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -744,7 +746,14 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// like the ideal: split into parts, or one direction either way, whichever clears most for least
 			const P0: PlanOptions = { ...DEFAULTS, ...opts };
 			const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
-			const rs = [r, planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((x): x is PlanResult => !('error' in x));
+			const tries = (o: Partial<PlanOptions>, r0?: PlanResult | { error: string }) =>
+				[r0 ?? planOne(area, entry, o, dock), planOne(area, entry, { ...o, laneDir: a }, dock), planOne(area, entry, { ...o, laneDir: a + Math.PI / 2 }, dock)].filter(
+					(x): x is PlanResult => !('error' in x)
+				);
+			const rs = tries(opts, r);
+			// tridents only where they beat backing out, unless that leaves snow it can't get to: then a
+			// trident at every lane end that needs one
+			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }));
 			if (rs.length) {
 				const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
 				const covMax = Math.max(...rs.map((x) => x.stats.coverage));
@@ -2158,6 +2167,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const dot2 = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
 	/** spots a fork just made room on (for the next lane to start from) */
 	const forkSpots: Pt[] = [];
+	let padC: Pt | null = null;
 	let lastPlow: Pt[] | null = null;
 	const syncPose = () => {
 		pose = poseAfter(raw.length ? raw : seq.slice(-1), pose.p, pose.h);
@@ -2595,85 +2605,135 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					if (k >= 0) ks.add(k);
 				}
 			}
+			// only the cells the blade really covers (centre within its half width), as the stamp counts them
+			const near = (k: number) => {
+				const c: Pt = [Ef.x0 + ((k % Ef.nx) + 0.5) * Ef.cell, Ef.y0 + (Math.floor(k / Ef.nx) + 0.5) * Ef.cell];
+				let m = Infinity;
+				for (let i = 1; i < ap.length; i++) {
+					const a = ap[i - 1],
+						e = sub(ap[i], a),
+						L2 = e[0] * e[0] + e[1] * e[1] || 1,
+						u = Math.max(0, Math.min(1, dot2(sub(c, a), e) / L2));
+					m = Math.min(m, len(sub(c, add(a, mul(e, u)))));
+				}
+				return m <= hw - 0.01;
+			};
+			for (const k of [...ks]) if (!near(k)) ks.delete(k);
 			return ks;
 		};
-		let best: { plan: Prong[]; cost: number; d: number; sg: number } | null = null;
+		let best: {
+			plan: Prong[];
+			cost: number;
+			d: number;
+			sg: number;
+			score: number;
+		} | null = null;
 		for (const sg of nb) {
 			const cand = prongs(sg).map((x) => ({ ...x, ks: cellsUnder(x.ap) }));
-			for (let d = 0.8; d <= Math.min(PAD_BACK, L - 0.3); d += 0.4) {
-				const T = pointAt(track, L - d).p,
-					C = beside(sg, d);
-				// both circles must fit inside the area
-				if (edgeDist(T) < halfFoot - 0.05 || edgeDist(C) < halfFoot - 0.05) continue;
-				const need = new Set<number>();
-				for (let t = 0; t <= 1.0001; t += 0.1) {
-					const q = add(T, mul(sub(C, T), t));
-					const i0 = Math.floor((q[0] - halfFoot - Ef.x0) / Ef.cell),
-						i1 = Math.floor((q[0] + halfFoot - Ef.x0) / Ef.cell),
-						j0 = Math.floor((q[1] - halfFoot - Ef.y0) / Ef.cell),
-						j1 = Math.floor((q[1] + halfFoot - Ef.y0) / Ef.cell);
-					for (let j = j0; j <= j1; j++)
-						for (let i = i0; i <= i1; i++) {
-							if (i < 0 || j < 0 || i >= Ef.nx || j >= Ef.ny) continue;
-							const cx = Ef.x0 + (i + 0.5) * Ef.cell - q[0],
-								cy = Ef.y0 + (j + 0.5) * Ef.cell - q[1];
-							if (cx * cx + cy * cy > (halfFoot - Ef.cell) ** 2) continue;
-							const k = j * Ef.nx + i;
-							if (Ef.ins[k] && !isClear(Ef, k)) need.add(k);
-						}
-				}
-				const plan: Prong[] = [];
-				let cost = 0,
-					at0 = L;
-				while (need.size) {
-					let pick: (typeof cand)[number] | null = null,
-						pv = 0,
-						pc = 0;
-					for (const c of cand) {
-						let n = 0;
-						for (const k of c.ks) if (need.has(k)) n++;
-						if (!n) continue;
-						const cc = 2 * polyLen(c.ap) + Math.abs(at0 - (L - c.b)) + 0.3;
-						if (n / cc > pv) {
-							pv = n / cc;
-							pick = c;
-							pc = cc;
-						}
+			for (let d = 0.8; d <= Math.min(PAD_BACK, L - 0.3); d += 0.4)
+				for (let k = 1; k <= 3; k++) {
+					const T = pointAt(track, L - d).p,
+						C = beside(sg * k, d);
+					// One wide spin zone beside this lane, centred on the next lane's line: it curves forward into
+					// it, spins, and goes out the other side onto the lane after (one lane skipped). The way in
+					// from its own track only needs to be as wide as the machine.
+					// k > 1: a wider zone, a spin circle on each of the next k lane lines, so the lanes after this
+					// one end in room that is already there (one long trident serving several lanes)
+					const Cs = Array.from({ length: k }, (_, j) => beside(sg * (j + 1), d));
+					if (Cs.some((c) => edgeDist(c) < halfFoot + 0.7 * Ef.cell)) continue;
+					const need = new Set<number>();
+					const qs: [Pt, number][] = [];
+					for (let t = 0; t <= 1.0001; t += 0.1) qs.push([add(T, mul(sub(C, T), t)), hw + 0.15]);
+					for (const c of Cs) qs.push([c, halfFoot]);
+					for (const [q, rq] of qs) {
+						const i0 = Math.floor((q[0] - rq - Ef.x0) / Ef.cell),
+							i1 = Math.floor((q[0] + rq - Ef.x0) / Ef.cell),
+							j0 = Math.floor((q[1] - rq - Ef.y0) / Ef.cell),
+							j1 = Math.floor((q[1] + rq - Ef.y0) / Ef.cell);
+						for (let j = j0; j <= j1; j++)
+							for (let i = i0; i <= i1; i++) {
+								if (i < 0 || j < 0 || i >= Ef.nx || j >= Ef.ny) continue;
+								const cx = Ef.x0 + (i + 0.5) * Ef.cell - q[0],
+									cy = Ef.y0 + (j + 0.5) * Ef.cell - q[1];
+								if (cx * cx + cy * cy > (rq - Ef.cell) ** 2) continue;
+								const k = j * Ef.nx + i;
+								if (Ef.ins[k] && !isClear(Ef, k)) need.add(k);
+							}
 					}
-					if (!pick) break;
-					plan.push(pick);
-					cost += pc;
-					at0 = L - pick.b;
-					for (const k of pick.ks) need.delete(k);
-					if (best && cost >= best.cost) break;
+					const plan: Prong[] = [];
+					let cost = 0,
+						at0 = L;
+					while (need.size) {
+						let pick: (typeof cand)[number] | null = null,
+							pv = 0,
+							pc = 0;
+						for (const c of cand) {
+							let n = 0;
+							for (const k of c.ks) if (need.has(k)) n++;
+							if (!n) continue;
+							const cc = 2 * polyLen(c.ap) + Math.abs(at0 - (L - c.b)) + 0.3;
+							if (n / cc > pv) {
+								pv = n / cc;
+								pick = c;
+								pc = cc;
+							}
+						}
+						if (!pick) break;
+						plan.push(pick);
+						cost += pc;
+						at0 = L - pick.b;
+						for (const k of pick.ks) need.delete(k);
+						if (best && cost / k >= best.score) break;
+					}
+					if (need.size || (best && cost / k >= best.score)) continue;
+					best = { plan, cost, d, sg, score: cost / k };
 				}
-				if (need.size || (best && cost >= best.cost)) continue;
-				best = { plan, cost, d, sg };
-			}
 		}
-		if (!best || best.cost > FORK_MAX) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
-		let at = L;
+		let at = L,
+			lastAp: Pt[] | null = null;
 		const n0 = raw.length;
 		for (const x of plan) {
 			const ap = x.ap;
-			if (!freshRange(ap)) continue;
+			if (![...cellsUnder(ap)].some((k) => Ef.ins[k] && !isClear(Ef, k))) continue;
 			if (at > L - x.b + 0.02) move('reverse', slice(track, L - x.b, at).reverse(), 'Back up along its own track to the next prong');
 			else if (at < L - x.b - 0.02) move('transit', slice(track, at, L - x.b), 'Drive on over cleared ground');
 			syncPose();
-			const pl = plowFresh(ap, 'Trident prong', false, false, false);
-			if (pl) move('reverse', slice(ap, 0, pl.d1).reverse(), 'Back up along the prong just plowed');
+			// the whole prong: the fine grid that spins are checked on can have snow past where the coarse
+			// one sees the end of it
+			const fr = freshRange(ap),
+				La = polyLen(ap),
+				d0 = fr ? Math.max(0, fr[0] - 0.3) : 0;
+			if (d0 > 0.05)
+				raw.push({
+					kind: 'transit',
+					pts: slice(ap, 0, d0),
+					label: 'Drive over cleared ground'
+				});
+			const pts = slice(ap, d0, La);
+			raw.push({ kind: 'plow', pts, label: 'Trident prong' });
+			stampE(pts);
+			move('reverse', ap.slice().reverse(), 'Back up along the prong just plowed');
+			lastAp = ap;
 			at = L - x.b;
 			syncPose();
 		}
+		// the last prong: no backing all the way out of it. The trident is clear now, so it backs up only
+		// as far as it needs to spin there and then goes on forwards into the next lane.
+		const lr = raw[raw.length - 1];
+		if (lastAp && lr && lr.kind === 'reverse' && lr.label === 'Back up along the prong just plowed') {
+			raw.pop();
+			lastPlow = slice(track, 0, at).concat(lastAp.slice(1));
+		} else lastPlow = slice(track, 0, at);
 		if (raw.length > n0) forks++;
+		padC = beside(best.sg, best.d);
 		for (let d = 0; d <= Math.min(PAD_BACK, L); d += 0.2) {
 			forkSpots.push(pointAt(track, L - d).p);
 			forkSpots.push(beside(best.sg, d));
 		}
 		// it's on its own track now: backing out from here, if it must, is along that track
-		lastPlow = slice(track, 0, at);
 		syncPose();
 	}
 	function goHome() {
@@ -3707,9 +3767,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					const sameRun = all.filter((c) => c.x.li !== undefined && c.x.run === cp.laneRun[lastLi]);
 					if (sameRun.length) {
 						const dv = (c: (typeof all)[number]) => Math.abs(tridentV[c.x.li!] - tridentV[lastLi]);
-						const m = Math.min(...sameRun.map(dv));
-						const nextOnes = sameRun.filter((c) => dv(c) < m + 0.05);
-						const tryFirst = nextOnes.filter((c) => !!reach(c.pts, R));
+						const nextOnes = sameRun.filter((c) => dv(c) < 2 * s + 0.1);
+						// just made a pad: the lane on its far side first (one lane skipped), starting from the pad,
+						// so the skipped lane later runs into this pad from the other end
+						const pc = padC;
+						const skip = pc ? nextOnes.filter((c) => dv(c) > 1.5 * s && len(sub(c.pts[0], pc)) < 2.5 && !!reach(c.pts, R)) : [];
+						const tryFirst = skip.length ? skip : nextOnes.filter((c) => !!reach(c.pts, R));
 						if (tryFirst.length) all = tryFirst;
 					}
 				}
@@ -3752,6 +3815,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// trident turns: a fork at the end of the lane, to turn round into the next one
 			if (trident && lastPlow && pick.x.stage === 1) {
 				syncPose();
+				padC = null;
 				forkPad(lastPlow);
 				spots.push(...forkSpots.splice(0));
 				syncPose();
