@@ -4230,7 +4230,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				navVer++;
 				syncPose();
 			};
-			const W = P.seed ? 1 : (P.beam ?? 4),
+			const W = P.beam ?? (P.seed ? 1 : 4),
 				K = W > 1 ? 3 : 1;
 			let beam: Snap[] = [snap()];
 			const done: Snap[] = [];

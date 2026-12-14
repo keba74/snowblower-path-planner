@@ -32,7 +32,8 @@ const NAMES: Record<string, string> = {
 	zones: 'Spin zones',
 	twostep: 'Two-step',
 	corners: 'Fewest spin zones',
-	trident: 'Trident turns'
+	trident: 'Trident turns',
+	free: 'Free search'
 };
 
 /** In words, what one area's settings are */
@@ -44,6 +45,7 @@ export function describe(o: Partial<PlanOptions>): string {
 		if (o.padAlways) bits.push('a trident at every lane end');
 		if (o.entryPad) bits.push('turning pad at the entry');
 	}
+	if (o.mode === 'free') bits.push(`searched ${o.beam ?? 4} routes wide${o.strip ? `, in strips of ${o.strip}` : ''}`);
 	if (o.mode === 'twostep' && o.zoneAccess === 'own') bits.push('its own drive out to each zone');
 	if ((o.mode === 'trident' || o.mode === 'corners') && o.zoneRadius !== undefined) bits.push(`${Math.round(o.zoneRadius / FT)} ft carving`);
 	return bits.join(', ');
