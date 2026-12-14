@@ -53,6 +53,8 @@ export interface PlanOptions {
 	edgeLaps?: number;
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
+	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
+	padAlways?: boolean;
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -744,7 +746,14 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// like the ideal: split into parts, or one direction either way, whichever clears most for least
 			const P0: PlanOptions = { ...DEFAULTS, ...opts };
 			const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
-			const rs = [r, planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((x): x is PlanResult => !('error' in x));
+			const tries = (o: Partial<PlanOptions>, r0?: PlanResult | { error: string }) =>
+				[r0 ?? planOne(area, entry, o, dock), planOne(area, entry, { ...o, laneDir: a }, dock), planOne(area, entry, { ...o, laneDir: a + Math.PI / 2 }, dock)].filter(
+					(x): x is PlanResult => !('error' in x)
+				);
+			const rs = tries(opts, r);
+			// tridents only where they beat backing out, unless that leaves snow it can't get to: then a
+			// trident at every lane end that needs one
+			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }));
 			if (rs.length) {
 				const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
 				const covMax = Math.max(...rs.map((x) => x.stats.coverage));
@@ -2680,10 +2689,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					best = { plan, cost, d, sg, score: cost / k };
 				}
 		}
-		if (!best || best.score > FORK_MAX) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
-		let at = L;
+		let at = L,
+			lastAp: Pt[] | null = null;
 		const n0 = raw.length;
 		for (const x of plan) {
 			const ap = x.ap;
@@ -2706,9 +2716,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			raw.push({ kind: 'plow', pts, label: 'Trident prong' });
 			stampE(pts);
 			move('reverse', ap.slice().reverse(), 'Back up along the prong just plowed');
+			lastAp = ap;
 			at = L - x.b;
 			syncPose();
 		}
+		// the last prong: no backing all the way out of it. The trident is clear now, so it backs up only
+		// as far as it needs to spin there and then goes on forwards into the next lane.
+		const lr = raw[raw.length - 1];
+		if (lastAp && lr && lr.kind === 'reverse' && lr.label === 'Back up along the prong just plowed') {
+			raw.pop();
+			lastPlow = slice(track, 0, at).concat(lastAp.slice(1));
+		} else lastPlow = slice(track, 0, at);
 		if (raw.length > n0) forks++;
 		padC = beside(best.sg, best.d);
 		for (let d = 0; d <= Math.min(PAD_BACK, L); d += 0.2) {
@@ -2716,7 +2734,6 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			forkSpots.push(beside(best.sg, d));
 		}
 		// it's on its own track now: backing out from here, if it must, is along that track
-		lastPlow = slice(track, 0, at);
 		syncPose();
 	}
 	function goHome() {
