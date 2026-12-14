@@ -3,6 +3,7 @@
 	import 'leaflet/dist/leaflet.css';
 	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
+	import { describe as describeOpt } from '../lib/optimise';
 	import { corridorPlan, type CorridorPlan } from '../lib/cells';
 	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
@@ -234,14 +235,70 @@
 	}
 	type Mode = Params['mode'];
 	function runMode(f: LocalFrame, areas: AreaState[], mode: Mode): RunResult {
+		const [base, ao] = mode === 'best' ? (['lanes', optOk ? p.opt!.areaOpts : {}] as const) : ([mode, {}] as const);
 		return buildRun(
 			areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
 			S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
 			S.dock ? f.toXY(S.dock as LL) : null,
 			runIds,
-			{ ...opts(), mode },
-			{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
+			{ ...opts(), mode: base },
+			{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid },
+			ao
 		);
+	}
+	// ---------- the optimiser: tries the patterns and their options, area by area, in a worker ----------
+	/** what the optimiser's result depends on: the layout and the machine settings, not the pattern */
+	const optSig = $derived(
+		JSON.stringify([
+			S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges]),
+			S.paths.map((x) => x.pts),
+			S.dock,
+			runIds,
+			[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius]
+		])
+	);
+	const optOk = $derived(!!p.opt && p.opt.sig === optSig);
+	let optRun = $state.raw<{ done: number; total: number; trying: string; effort: number } | null>(null);
+	let optWorker: Worker | null = null;
+	function startOpt() {
+		const areas = S.areas.filter((a) => a.outer.length >= 3);
+		if (!areas.length || !S.dock) return;
+		const f = new LocalFrame([...areas.flatMap((a) => a.outer), S.dock] as LL[]);
+		const sig = optSig;
+		optWorker?.terminate();
+		optWorker = new Worker(new URL('../lib/opt.worker.ts', import.meta.url), { type: 'module' });
+		optRun = { done: 0, total: 1, trying: 'Starting…', effort: NaN };
+		optWorker.onmessage = (e) => {
+			const v = e.data;
+			optRun = { done: v.done, total: v.total, trying: v.trying, effort: v.best.effort };
+			if (v.final) {
+				optWorker?.terminate();
+				optWorker = null;
+				optRun = null;
+				const b = v.best;
+				S.params = { ...S.params, mode: 'best', opt: { sig, areaOpts: b.areaOpts, effort: b.effort, over: b.over, coverage: b.coverage, start: { effort: b.start.effort, over: b.start.over, coverage: b.start.coverage } } };
+				changed();
+			}
+		};
+		optWorker.onerror = (e) => {
+			optWorker?.terminate();
+			optWorker = null;
+			optRun = null;
+			error = `The optimiser hit a problem (${e.message}).`;
+		};
+		optWorker.postMessage({
+			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+			paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
+			dock: f.toXY(S.dock as LL),
+			runIds: [...runIds],
+			opts: { ...opts(), mode: 'lanes' },
+			full: { radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
+		});
+	}
+	function stopOpt() {
+		optWorker?.terminate();
+		optWorker = null;
+		optRun = null;
 	}
 	// ---------- the patterns side by side ----------
 	const MODES: { k: Mode; label: string }[] = [
@@ -269,9 +326,10 @@
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
 	function scheduleCompare(f: LocalFrame, areas: AreaState[], main: RunResult) {
 		clearTimeout(cmpTimer);
-		compare = MODES.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : null }));
+		const modes = optOk ? [...MODES, { k: 'best' as Mode, label: 'Best found (optimiser)' }] : MODES;
+		compare = modes.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : null }));
 		if (!main.steps.length) return (compare = []);
-		const todo = MODES.filter((m) => m.k !== p.mode);
+		const todo = modes.filter((m) => m.k !== p.mode);
 		const next = () => {
 			const m = todo.shift();
 			if (!m) return;
@@ -961,6 +1019,26 @@
 			</table>
 			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. "vs ideal" is how much more battery a pattern takes than the ideal reference, which spins anywhere. Tap a row to switch pattern.</p>
 		{/if}
+		{#if result?.steps.length || optRun}
+			<div class="opt">
+				{#if optRun}
+					<p><b>Finding the best plan…</b> {optRun.done} of {optRun.total} tries{Number.isFinite(optRun.effort) ? `, best so far ${fmtFt(optRun.effort)}` : ''}</p>
+					<progress max={optRun.total} value={optRun.done}></progress>
+					<p class="hint">{optRun.trying}</p>
+					<button onclick={stopOpt}>Stop</button>
+				{:else}
+					<button onclick={startOpt}>{optOk ? 'Search again' : 'Find the best plan'}</button>
+					{#if optOk}
+						<p class="hint">
+							Best found: <b>{fmtFt(p.opt!.effort)}</b> of battery, {fmtFt(p.opt!.over)} over cleared ground, {(p.opt!.coverage * 100).toFixed(1)}% cleared (Straight lanes as it is: {fmtFt(p.opt!.start.effort)}, {fmtFt(p.opt!.start.over)}). It's the “Best found” row in the table.
+							{#each S.areas.filter((a) => p.opt!.areaOpts[a.id]) as a (a.id)}<br />{a.name}: {describeOpt(p.opt!.areaOpts[a.id])}{/each}
+						</p>
+					{:else}
+						<p class="hint">{p.opt ? 'The layout or settings changed since the last search, so run it again. ' : ''}Tries every pattern, its options and lane directions every 5°, area by area, and keeps the plan that uses least battery, counting driving over cleared ground twice and snow left behind three times over. Every rule still applies, and it never spins on snow. A few minutes; you can keep using the page.</p>
+					{/if}
+				{/if}
+			</div>
+		{/if}
 		<div class="stats">
 			{#each stats as [b, t] (t)}<div class="stat"><b>{b}</b><span>{t}</span></div>{/each}
 		</div>
@@ -1530,5 +1608,14 @@
 		.mapwrap {
 			grid-row: 1;
 		}
+	}
+	.opt {
+		margin: 0.6rem 0;
+		padding: 0.6rem;
+		border: 1px solid #2c4256;
+		border-radius: 8px;
+	}
+	.opt progress {
+		width: 100%;
 	}
 </style>
