@@ -56,7 +56,7 @@
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
-		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners'], note: 'Used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
+		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners', 'trident'], note: 'Fewest spin zones: used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
@@ -249,6 +249,7 @@
 		{ k: 'zones', label: 'Spin zones' },
 		{ k: 'twostep', label: 'Two-step' },
 		{ k: 'corners', label: 'Fewest spin zones' },
+		{ k: 'trident', label: 'Trident turns (experiment)' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
 	let zonePlans: CorridorPlan[] | null = null;
@@ -885,7 +886,13 @@
 			<button role="radio" aria-checked={p.mode === 'corners'} class:on={p.mode === 'corners'} onclick={() => setParam('mode', 'corners')}>
 				<b>Fewest spin zones</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Green: making room first. Red: the lanes between the corridors.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'trident'} class:on={p.mode === 'trident'} onclick={() => setParam('mode', 'trident')}>
+				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>
+			</button>
 		</div>
+		{#if p.mode === 'trident'}
+			<p class="hint">The prongs use the "Tightest curve while carving spin zones" slider below. A spin needs a cleared circle about 1.6 m across, so each trident reaches about three lanes wide. Where it can't fit one (against an edge or a point) it backs out instead. Parts it can't get into without spinning on snow are left for the edge laps.</p>
+		{/if}
 		{#if p.mode === 'corners'}
 			<p class="hint">Green comes first, one corridor at a time: one drive out to a corner, back-and-forth curves there to carve the spin zone, then the corridor across to its partner zone (carved the same way where it ends), three passes wide. Then the same at the other end. Red are the lanes, end to end, spinning in the cleared corridors. Where a zone won't fit (a pointed corner) or can't be reached, the lanes there run on to the edge and back out.</p>
 			<label class="check"><input type="checkbox" bind:checked={showAreas} onchange={showZoneAreas} /> Show the spin zones and corridors (shaded green), also in Play</label>
