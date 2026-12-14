@@ -55,6 +55,10 @@ export interface PlanOptions {
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
+	/** trident turns: a spine between throw lines on two sides (default on) */
+	spine?: boolean;
+	/** internal: the spine's middle line, found by findSpine */
+	spineLine?: [Pt, Pt];
 }
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -738,9 +742,115 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 	return r2;
 }
 
+/**
+ * Trident turns with throw lines on two sides: a spine where the snow splits between them. The lanes
+ * run across the spine from one throw line to the other, so each half is thrown out its own side.
+ * Picks the lane direction where most of the lane length has a throw line at both ends, and fits a
+ * straight spine through the middles of those lanes. Null where there's no such direction.
+ */
+export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number, M: number): { th: number; line: [Pt, Pt] } | null {
+	if (throwSet.size < 2 || A.outer.length < 3) return null;
+	const n = A.outer.length;
+	const tE = A.outer.map((a, i) => [a, A.outer[(i + 1) % n]] as [Pt, Pt]).filter((_, i) => throwSet.has(i));
+	const sd = (p: Pt, a: Pt, b: Pt) => {
+		const e = sub(b, a),
+			L2 = e[0] * e[0] + e[1] * e[1] || 1e-12;
+		const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / L2));
+		return len(sub(p, add(a, mul(e, t))));
+	};
+	const d2 = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
+	const unit = (v: Pt): Pt => mul(v, 1 / (len(v) || 1));
+	// throw sides: runs of throw edges that carry on in about the same direction
+	const E = A.outer.map((a, i) => ({ a, b: A.outer[(i + 1) % n], i }));
+	const cont = (i: number) => {
+		const e0 = E[(i - 1 + n) % n],
+			e1 = E[i];
+		return throwSet.has(e0.i) && throwSet.has(e1.i) && d2(unit(sub(e0.b, e0.a)), unit(sub(e1.b, e1.a))) > Math.cos((35 * Math.PI) / 180);
+	};
+	let st = 0;
+	while (st < n && cont(st)) st++;
+	if (st === n) st = 0;
+	const sides: { edges: [Pt, Pt][]; d: Pt; L: number }[] = [];
+	for (let k = 0; k < n; k++) {
+		const e = E[(st + k) % n];
+		if (!throwSet.has(e.i)) continue;
+		if (k > 0 && cont(e.i) && sides.length) sides[sides.length - 1].edges.push([e.a, e.b]);
+		else sides.push({ edges: [[e.a, e.b]], d: [0, 0], L: 0 });
+	}
+	for (const sdg of sides) {
+		sdg.d = unit(sub(sdg.edges[sdg.edges.length - 1][1], sdg.edges[0][0]));
+		sdg.L = sdg.edges.reduce((m, [a, b]) => m + len(sub(b, a)), 0);
+	}
+	const near = (p: Pt, sdg: { edges: [Pt, Pt][] }) => Math.min(...sdg.edges.map(([a, b]) => sd(p, a, b))) < M + hw + 0.4;
+	const Q = inset(shapeRings(A.outer, A.holes), M);
+	let best: { th: number; line: [Pt, Pt]; score: number } | null = null;
+	// two throw sides facing each other: the lanes run straight across from one to the other
+	for (let ia = 0; ia < sides.length; ia++)
+		for (let ib = ia + 1; ib < sides.length; ib++) {
+			const SA = sides[ia],
+				SB = sides[ib];
+			if (d2(SA.d, SB.d) > -0.6) continue;
+			const axis = unit(sub(SA.d, SB.d));
+			const th = Math.atan2(axis[1], axis[0]) + Math.PI / 2,
+				u: Pt = [Math.cos(th), Math.sin(th)],
+				nn: Pt = [-u[1], u[0]];
+			const rows = laneSegs(Q, th, s, hw);
+			const ok: ({ v: number; w: number; L: number } | null)[] = rows.map((row) => {
+				let lo: [Pt, Pt] | null = null;
+				for (const sg of row) if (!lo || len(sub(sg[1], sg[0])) > len(sub(lo[1], lo[0]))) lo = sg;
+				if (!lo) return null;
+				const L = len(sub(lo[1], lo[0]));
+				// long enough to have a spine to cross and a trident at each end
+				if (L < 4 || !((near(lo[0], SA) && near(lo[1], SB)) || (near(lo[0], SB) && near(lo[1], SA)))) return null;
+				return { v: d2(lo[0], nn), w: (d2(lo[0], u) + d2(lo[1], u)) / 2, L };
+			});
+		// the longest run of lanes next to each other that qualify (a gap of one lane is fine)
+		let run: { v: number; w: number; L: number }[] = [],
+			cur: { v: number; w: number; L: number }[] = [],
+			gap = 0;
+		for (const q of ok) {
+			if (q) {
+				cur.push(q);
+				gap = 0;
+			} else if (++gap > 1) {
+				if (cur.length > run.length) run = cur;
+				cur = [];
+			}
+		}
+		if (cur.length > run.length) run = cur;
+		const score = run.reduce((m, q) => m + q.L, 0);
+		if (run.length < 6 || (best && score <= best.score)) continue;
+		// straight line w = a + b v through the middles
+		const N = run.length,
+			mv = run.reduce((m, q) => m + q.v, 0) / N,
+			mw = run.reduce((m, q) => m + q.w, 0) / N;
+		let sxx = 0,
+			sxy = 0;
+		for (const q of run) {
+			sxx += (q.v - mv) ** 2;
+			sxy += (q.v - mv) * (q.w - mw);
+		}
+		const b = sxx > 1e-9 ? sxy / sxx : 0;
+		const at = (v: number): Pt => add(mul(nn, v), mul(u, mw + b * (v - mv)));
+		const v0 = Math.min(...run.map((q) => q.v)) - s / 2,
+			v1 = Math.max(...run.map((q) => q.v)) + s / 2;
+		best = { th, line: [at(v0), at(v1)], score };
+		}
+	return best && { th: best.th, line: best.line };
+}
+
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	if (opts.mode === 'corners' || opts.mode === 'trident') {
 		// where the parts and corridors can't be reached, the area is planned as straight lanes instead
+		if (opts.mode === 'trident' && opts.laneDir === undefined && opts.spine !== false && !opts.spineLine) {
+			// throw lines on two sides: a spine between them first, then lanes across it
+			const P0: PlanOptions = { ...DEFAULTS, ...opts };
+			const sp = findSpine({ outer: area.outer, holes: area.holes ?? [] }, new Set(area.throwEdges ?? []), P0.width - P0.overlap, P0.width / 2, P0.margin);
+			if (sp) {
+				const rs = planOne(area, entry, { ...opts, laneDir: sp.th, spineLine: sp.line }, dock);
+				if (!('error' in rs) && rs.stats.coverage >= 0.9) return rs;
+			}
+		}
 		let r = planOne(area, entry, opts, dock);
 		if (opts.mode === 'trident' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 			// like the ideal: split into parts, or one direction either way, whichever clears most for least
@@ -3368,6 +3478,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 
 	/** across position of each trident lane, for going on to the one beside it */
 	const tridentV: number[] = [];
+	/** the spine's three passes (middle first), when there is one */
+	const spinePasses: Pt[][] = [];
 	/** Trident turns: the ideal's lanes (parts, each back and forth in its own direction), no corridors */
 	function tridentPlan(): CorridorPlan {
 		const Q = inset(rings0, M);
@@ -3385,6 +3497,37 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					tridentV.push(dot2(mul(add(a, b), 0.5), nn));
 				}
 		});
+		// the spine: three passes side by side, as far along as the edges allow
+		spinePasses.length = 0;
+		if (P.spineLine) {
+			const [a, b] = P.spineLine,
+				v = sub(b, a),
+				L = len(v) || 1,
+				uu = mul(v, 1 / L),
+				nq = left(uu);
+			const clip = (p0: Pt, p1: Pt): Pt[] | null => {
+				const ok = (q: Pt) => inside(q, A) && edgeDist(q) >= M + hw - 0.05;
+				const Lp = len(sub(p1, p0));
+				// the longest stretch inside, along the line and a little past its ends
+				let bestR: [number, number] | null = null,
+					st: number | null = null;
+				for (let d = -1.5; d <= Lp + 1.6; d += 0.1) {
+					if (d <= Lp + 1.5 && ok(add(p0, mul(uu, d)))) {
+						if (st === null) st = d;
+					} else if (st !== null) {
+						if (!bestR || d - 0.1 - st > bestR[1] - bestR[0]) bestR = [st, d - 0.1];
+						st = null;
+					}
+				}
+				if (!bestR || bestR[1] - bestR[0] < 2) return null;
+				const [d0, d1] = bestR;
+				return [add(p0, mul(uu, d0)), add(p0, mul(uu, d1))];
+			};
+			for (const o of [0, 1, -1]) {
+				const c = clip(add(a, mul(nq, o * s)), add(b, mul(nq, o * s)));
+				if (c) spinePasses.push(c);
+			}
+		}
 		return { th: parts[0]?.th ?? 0, parts: [], corridors: [], zones: [], setup: [], setupKind: [], lanes, full: lanes, stubs: [], groups: [], laneRun, stubRun: [] };
 	}
 
@@ -3699,6 +3842,44 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				lastPlow = null;
 				syncPose();
 			}
+		}
+		// trident turns with a spine: a long trident first, the middle prong from the near end to the far
+		// end, then one prong either side of it the same way, so it can spin anywhere along it
+		if (trident && spinePasses.length) {
+			const near = len(sub(spinePasses[0][0], pose.p)) <= len(sub(spinePasses[0][1], pose.p));
+			const ord = (q: Pt[]) => (near ? q : q.slice().reverse());
+			const names = ['Spine: middle prong', 'Spine: prong beside it', 'Spine: prong on the other side'];
+			const extra: Pt[][] = [];
+			spinePasses.forEach((q, k) => {
+				let r = reach(ord(q), Rz, false, 0.08) ?? reach(ord(q), Rz);
+				// no way onto it: a straight drive out to its near end, and a spin zone carved there first
+				if (!r && k === 0) {
+					const Z = ord(q)[0];
+					if (!spinIn(Z)) {
+						const tr = approach(Z);
+						if (tr && fan(Z, tr)) spots.push(Z);
+					} else spots.push(Z);
+					r = reach(ord(q), Rz, false, 0.08) ?? reach(ord(q), Rz);
+				}
+				r ??= reach(ord(q).slice().reverse(), Rz);
+				if (!r) return;
+				apply(r.steps);
+				syncPose();
+				green(r.pts, names[k]);
+				if (r.rest) extra.push(r.rest);
+			});
+			// whatever is left in it: the bits behind where a prong started partway, and between the prongs
+			if (spinePasses.length === 3) for (const t of [0.5, -0.5]) extra.push(spinePasses[0].map((q, i) => add(q, mul(sub(spinePasses[t > 0 ? 1 : 2][i], q), Math.abs(t) * 2 * 0.5))));
+			for (const x of extra) {
+				const fr = freshRange(x);
+				if (!fr || fr[1] - fr[0] < 0.3) continue;
+				const r = reach(x, Rz, false, 0.08) ?? reach(x.slice().reverse(), Rz, false, 0.08) ?? reach(x, Rz) ?? reach(x.slice().reverse(), Rz);
+				if (!r || !freshRange(r.pts)) continue;
+				apply(r.steps);
+				syncPose();
+				green(r.pts, 'Spine: clearing what is left');
+			}
+			syncPose();
 		}
 
 		// ----- then the lanes between the corridors -----

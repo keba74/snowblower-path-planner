@@ -15,6 +15,7 @@ export interface Params {
 	zoneAccess: 'lane' | 'own';
 	allow90: boolean;
 	padAlways?: boolean;
+	spine?: boolean;
 	zoneRadius?: number; // ft, Fewest spin zones: tightest curve while carving zones and corridors
 }
 
