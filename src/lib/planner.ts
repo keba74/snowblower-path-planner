@@ -739,8 +739,19 @@ export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, doc
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	if (opts.mode === 'corners' || opts.mode === 'trident') {
 		// where the parts and corridors can't be reached, the area is planned as straight lanes instead
-		const r = planOne(area, entry, opts, dock);
-		if (!('error' in r) && (r.stats.coverage >= 0.9)) return r;
+		let r = planOne(area, entry, opts, dock);
+		if (opts.mode === 'trident' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+			// like the ideal: split into parts, or one direction either way, whichever clears most for least
+			const P0: PlanOptions = { ...DEFAULTS, ...opts };
+			const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
+			const rs = [r, planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((x): x is PlanResult => !('error' in x));
+			if (rs.length) {
+				const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
+				const covMax = Math.max(...rs.map((x) => x.stats.coverage));
+				r = rs.filter((x) => x.stats.coverage >= covMax - 0.01).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+			}
+		}
+		if (!('error' in r) && (r.stats.coverage >= 0.9 || process.env.NOFB)) return r;
 		const r2 = planDir(area, entry, { ...opts, mode: 'lanes' }, dock);
 		if ('error' in r2 || (!('error' in r) && r2.stats.coverage < r.stats.coverage + 0.03)) return r;
 		r2.warnings.unshift(
@@ -2145,7 +2156,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		FORK_MAX = Number(process.env.FX ?? 12),
 		PRONG_OUT = Number(process.env.PO ?? 1.0),
 		PRONG_TURN = Number(process.env.PT ?? 1.2),
-		PAD_BACK = Number(process.env.PB ?? 2.5);
+		PAD_BACK = Number(process.env.PB ?? 4);
 	const dot2 = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
 	/** spots a fork just made room on (for the next lane to start from) */
 	const forkSpots: Pt[] = [];
@@ -2514,6 +2525,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		curNode = nd;
 		curD = dEnd;
 		syncPose();
+		if (process.env.FK && !second && nd.kind === 'lane' && nd.label.startsWith('Lane')) {
+			const n1 = raw.length;
+			forkPad(lastPlow);
+			if (raw.length > n1) {
+				// it's at the end of this lane still, on its own track
+				curNode = nd;
+				curD = len(sub(pose.p, nd.pts[0]));
+			}
+		}
 	}
 	/**
 	 * At the end of a run with snow on both sides: rather than back out the whole run, plow a fork
@@ -2559,55 +2579,101 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			for (let d = 0.2; d <= Math.min(PAD_BACK, L); d += 0.1) for (const sg of nb) if (spinIn(beside(sg, d))) return true;
 			return false;
 		};
-		const sides = [nb[0], -nb[0]];
-		// worked out first without driving it: only if the fork really makes room, for less than backing out
-		const prong = (b: number, side: number) => {
-			const J = pointAt(track, L - b);
-			const full = arc(J.p, J.h, side * PRONG_TURN, Rf);
-			// out to the side only as far as the room to turn needs, so the prongs stay short
-			const nJ = left(dir(J.h));
-			let cut = 1;
-			while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M && Math.abs(dot2(sub(full[cut - 1], J.p), nJ)) < PRONG_OUT) cut++;
-			const ap = full.slice(0, cut);
-			return ap.length < 2 || polyLen(ap) < 0.4 || !freshRange(ap) ? null : ap;
+		// Room to turn into the next lane: a spin circle on this track and one on the next lane's line,
+		// side by side, d back from the end (further back where the end is against an edge). Pick prongs
+		// that clear the most of the snow in there for the driving they take, until it is all clear.
+		type Prong = { b: number; ap: Pt[] };
+		const prongs = (sg: number): Prong[] => {
+			const out: Prong[] = [];
+			for (let b = 0.3; b <= Math.min(5, L - 0.3); b += 0.3) {
+				const J = pointAt(track, L - b),
+					nJ = left(dir(J.h));
+				for (const rr of [Rf, Rf * 1.6, Rf * 2.5])
+					for (const reach of [0.5, 0.8, 1.1, 1.4]) {
+						const full = arc(J.p, J.h, sg * Math.PI * 0.5, rr);
+						let cut = 1;
+						while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M && Math.abs(dot2(sub(full[cut - 1], J.p), nJ)) < reach) cut++;
+						const ap = full.slice(0, cut);
+						if (ap.length >= 2 && polyLen(ap) >= 0.4) out.push({ b, ap });
+					}
+			}
+			return out;
 		};
-		const plan: { b: number; side: number }[] = [];
-		E.gen++;
-		Ef.gen++;
-		let ok = false;
-		const done = () => room() && roomNext();
-		for (const b of [0.6, 1.2, 1.8, 2.4, 3.0, 3.6, 4.2]) {
-			if (ok || b > L - 0.3) break;
-			for (const side of sides) {
-				if ((ok = done())) break;
-				const ap = prong(b, side);
-				if (!ap) continue;
-				stamp(E, ap, hw - 0.5 * E.cell, 1, true);
-				stamp(Ef, ap, hw, 1, true);
-				plan.push({ b, side });
+		const cellsUnder = (ap: Pt[]) => {
+			const ks = new Set<number>();
+			for (let d = 0, Lp = polyLen(ap); d <= Lp; d += Ef.cell * 0.5) {
+				const { p, h } = pointAt(ap, d),
+					nn = left(dir(h));
+				for (let o = -hw; o <= hw + 1e-9; o += Ef.cell * 0.5) {
+					const k = cellAt(Ef, add(p, mul(nn, o)));
+					if (k >= 0) ks.add(k);
+				}
 			}
-			ok = ok || done();
-		}
-		if (process.env.DBGF && !ok) console.log('F why', room(), roomNext());
-		let cost = 0;
-		if (ok) {
-			// the backing up it takes: along each prong, and along its own track to where they start
-			let at0 = L;
-			for (const x of plan) {
-				const ap = prong(x.b, x.side);
-				cost += (ap ? polyLen(ap) : 0) + Math.abs(at0 - (L - x.b));
-				at0 = L - x.b;
+			return ks;
+		};
+		let best: { plan: Prong[]; cost: number; d: number; sg: number } | null = null;
+		for (const sg of nb) {
+			const cand = prongs(sg).map((x) => ({ ...x, ks: cellsUnder(x.ap) }));
+			for (let d = 0.8; d <= Math.min(PAD_BACK, L - 0.3); d += 0.4) {
+				const T = pointAt(track, L - d).p,
+					C = beside(sg, d);
+				// both circles must fit inside the area
+				if (edgeDist(T) < halfFoot - 0.05 || edgeDist(C) < halfFoot - 0.05) continue;
+				const need = new Set<number>();
+				for (let t = 0; t <= 1.0001; t += 0.1) {
+					const q = add(T, mul(sub(C, T), t));
+					const i0 = Math.floor((q[0] - halfFoot - Ef.x0) / Ef.cell),
+						i1 = Math.floor((q[0] + halfFoot - Ef.x0) / Ef.cell),
+						j0 = Math.floor((q[1] - halfFoot - Ef.y0) / Ef.cell),
+						j1 = Math.floor((q[1] + halfFoot - Ef.y0) / Ef.cell);
+					for (let j = j0; j <= j1; j++)
+						for (let i = i0; i <= i1; i++) {
+							if (i < 0 || j < 0 || i >= Ef.nx || j >= Ef.ny) continue;
+							const cx = Ef.x0 + (i + 0.5) * Ef.cell - q[0],
+								cy = Ef.y0 + (j + 0.5) * Ef.cell - q[1];
+							if (cx * cx + cy * cy > (halfFoot - Ef.cell) ** 2) continue;
+							const k = j * Ef.nx + i;
+							if (Ef.ins[k] && !isClear(Ef, k)) need.add(k);
+						}
+				}
+				const plan: Prong[] = [];
+				let cost = 0,
+					at0 = L;
+				while (need.size) {
+					let pick: (typeof cand)[number] | null = null,
+						pv = 0,
+						pc = 0;
+					for (const c of cand) {
+						let n = 0;
+						for (const k of c.ks) if (need.has(k)) n++;
+						if (!n) continue;
+						const cc = 2 * polyLen(c.ap) + Math.abs(at0 - (L - c.b)) + 0.3;
+						if (n / cc > pv) {
+							pv = n / cc;
+							pick = c;
+							pc = cc;
+						}
+					}
+					if (!pick) break;
+					plan.push(pick);
+					cost += pc;
+					at0 = L - pick.b;
+					for (const k of pick.ks) need.delete(k);
+					if (best && cost >= best.cost) break;
+				}
+				if (need.size || (best && cost >= best.cost)) continue;
+				best = { plan, cost, d, sg };
 			}
 		}
-		E.gen++;
-		Ef.gen++;
-		if (process.env.DBGF) console.log('F try', ok, plan.length, cost.toFixed(1), backCost.toFixed(1), edgeDist(tip.p).toFixed(2), L.toFixed(1), 'tip', tip.p.map((v) => v.toFixed(1)).join(','), 'h', tip.h.toFixed(2), 'nb', nb.join(','), 'plan', plan.map((x) => x.b + ':' + x.side).join(' '));
-		if (!ok || !plan.length || cost > (trident ? FORK_MAX : backCost - 1)) return;
+		if (process.env.DBGF) console.log('F try', !!best, best?.plan.length, best?.cost.toFixed(1), edgeDist(tip.p).toFixed(2), L.toFixed(1));
+		if (!best || best.cost > FORK_MAX) return;
+		// the prongs in the order they start along the track, from the end back
+		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
 		let at = L;
 		const n0 = raw.length;
 		for (const x of plan) {
-			const ap = prong(x.b, x.side);
-			if (!ap) continue;
+			const ap = x.ap;
+			if (!freshRange(ap)) continue;
 			if (at > L - x.b + 0.02) move('reverse', slice(track, L - x.b, at).reverse(), 'Back up along its own track to start the fork');
 			else if (at < L - x.b - 0.02) move('transit', slice(track, at, L - x.b), 'Drive on over cleared ground');
 			syncPose();
@@ -2619,7 +2685,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (raw.length > n0) forks++;
 		for (let d = 0; d <= Math.min(PAD_BACK, L); d += 0.2) {
 			forkSpots.push(pointAt(track, L - d).p);
-			for (const sg of nb) forkSpots.push(beside(sg, d));
+			forkSpots.push(beside(best.sg, d));
 		}
 		// it's on its own track now: backing out from here, if it must, is along that track
 		lastPlow = slice(track, 0, at);
