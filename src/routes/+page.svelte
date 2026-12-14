@@ -4,6 +4,7 @@
 	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { describe as describeOpt } from '../lib/optimise';
+	import { optsOf, optSigOf, planInput } from '../lib/sitecalc';
 	import { corridorPlan, type CorridorPlan } from '../lib/cells';
 	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
@@ -205,23 +206,7 @@
 		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[], locked);
 	}
 	function opts() {
-		return {
-			mode: p.mode,
-			overlap: p.overlap * IN,
-			radius: p.radius * FT,
-			pad: p.pad * FT,
-			ribAngle: (p.ribAngle * Math.PI) / 180,
-			margin: p.margin * IN,
-			throwDist: p.throwDist * FT,
-			extra: p.extra,
-			spinFallback: p.spinFallback,
-			allow90: p.allow90 ?? false,
-			padAlways: p.padAlways ?? false,
-			spine: p.spine ?? true,
-			edgeLaps: p.edgeLaps ?? 0,
-			zoneAccess: p.zoneAccess ?? 'lane',
-			zoneRadius: (p.zoneRadius ?? 10) * FT
-		};
+		return optsOf(p);
 	}
 	function clearPlan() {
 		frame = null;
@@ -234,6 +219,31 @@
 		fx?.draw(0, 1);
 	}
 	type Mode = Params['mode'];
+	// ---------- the best found plan: worked out in a worker (a free search plan can take minutes) ----------
+	let bestCache: { key: string; r: RunResult } | null = null;
+	let bestPending = '';
+	let runWorker: Worker | null = null;
+	const bestKey = () => optSig + JSON.stringify(p.opt?.areaOpts ?? {});
+	/** the best found plan if it's worked out already; otherwise starts working it out and returns null */
+	function bestRun(): RunResult | null {
+		const key = bestKey();
+		if (bestCache?.key === key) return bestCache.r;
+		if (bestPending === key) return null;
+		const inp = planInput($state.snapshot(S) as SiteState);
+		if (!inp || !optOk) return null;
+		bestPending = key;
+		runWorker ??= new Worker(new URL('../lib/opt.worker.ts', import.meta.url), { type: 'module' });
+		runWorker.onmessage = (e) => {
+			if (e.data.type !== 'run') return;
+			bestPending = '';
+			bestCache = { key: e.data.key, r: e.data.result };
+			if (e.data.key !== bestKey()) return;
+			if (p.mode === 'best') replan();
+			else compare = compare.map((c) => (c.k === 'best' ? { ...c, s: e.data.result.steps.length ? e.data.result.stats : null } : c));
+		};
+		runWorker.postMessage({ type: 'run', key, areaOpts: $state.snapshot(p.opt!.areaOpts), ...inp });
+		return null;
+	}
 	function runMode(f: LocalFrame, areas: AreaState[], mode: Mode): RunResult {
 		const [base, ao] = mode === 'best' ? (['lanes', optOk ? p.opt!.areaOpts : {}] as const) : ([mode, {}] as const);
 		return buildRun(
@@ -248,15 +258,7 @@
 	}
 	// ---------- the optimiser: tries the patterns and their options, area by area, in a worker ----------
 	/** what the optimiser's result depends on: the layout and the machine settings, not the pattern */
-	const optSig = $derived(
-		JSON.stringify([
-			S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges]),
-			S.paths.map((x) => x.pts),
-			S.dock,
-			runIds,
-			[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius]
-		])
-	);
+	const optSig = $derived(optSigOf(S));
 	const optOk = $derived(!!p.opt && p.opt.sig === optSig);
 	let optRun = $state.raw<{ done: number; total: number; trying: string; effort: number } | null>(null);
 	let optWorker: Worker | null = null;
@@ -286,14 +288,42 @@
 			optRun = null;
 			error = `The optimiser hit a problem (${e.message}).`;
 		};
-		optWorker.postMessage({
-			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
-			paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
-			dock: f.toXY(S.dock as LL),
-			runIds: [...runIds],
-			opts: { ...opts(), mode: 'lanes' },
-			full: { radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid }
-		});
+		optWorker.postMessage(planInput($state.snapshot(S) as SiteState));
+	}
+	// ---------- the overnight search: GitHub's servers search for hours, the site loads the result ----------
+	const REPO = 'keba74/snowblower-path-planner';
+	const SEARCH_URL = `https://github.com/${REPO}/actions/workflows/search.yml`;
+	const RESULT_URL = `https://raw.githubusercontent.com/${REPO}/search-results/out/latest.json`;
+	let overnightMsg = $state('');
+	/** copy the layout for the search page; the link itself opens that page */
+	function copyForSearch() {
+		const { opt: _o, ...params } = $state.snapshot(S.params);
+		const text = JSON.stringify({ ...($state.snapshot(S) as SiteState), params });
+		io = text;
+		navigator.clipboard?.writeText(text).then(
+			() => (overnightMsg = 'Layout copied. On the GitHub page tap “Run workflow”, paste it into Layout and tap the green “Run workflow”. Come back in a few hours and tap “Load overnight result”.'),
+			() => (overnightMsg = 'Couldn’t copy by itself: the layout is in the box under Save, copy it from there.')
+		);
+	}
+	async function loadOvernight() {
+		overnightMsg = 'Loading…';
+		try {
+			const r = await fetch(`${RESULT_URL}?t=${Date.now()}`, { cache: 'no-store' });
+			if (!r.ok) throw new Error(r.status === 404 ? 'none yet' : `error ${r.status}`);
+			const res = await r.json();
+			if (!res?.opt?.areaOpts) throw new Error('not a search result');
+			const when = res.updated ? new Date(res.updated).toLocaleString() : 'unknown time';
+			if (res.sig !== optSig) {
+				overnightMsg = `The overnight result (saved ${when}) is for a different layout or different settings, so it wasn't loaded. Search again with this layout, or put back the settings it was run with.`;
+				return;
+			}
+			S.params = { ...S.params, mode: 'best', opt: { ...res.opt, sig: optSig } };
+			changed();
+			overnightMsg = `Loaded the overnight result from ${when}, after ${Math.round(res.minutes ?? 0)} minutes of searching.`;
+		} catch (e) {
+			const m = e instanceof Error ? e.message : String(e);
+			overnightMsg = m === 'none yet' ? 'No overnight result saved yet. If a search is running, it saves its best so far every 20 minutes.' : `Couldn't load the overnight result (${m}).`;
+		}
 	}
 	function stopOpt() {
 		optWorker?.terminate();
@@ -335,6 +365,12 @@
 			if (!m) return;
 			cmpTimer = setTimeout(() => {
 				let st: RunResult['stats'] | null = null;
+				if (m.k === 'best') {
+					const b = bestRun();
+					st = b && b.steps.length ? b.stats : null;
+					if (b) compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
+					return next();
+				}
 				try {
 					const r = runMode(f, areas, m.k);
 					st = r.steps.length ? r.stats : null;
@@ -370,6 +406,21 @@
 		} else preview = [];
 		showZoneAreas();
 		let r: RunResult;
+		if (p.mode === 'best' && optOk) {
+			const b = bestRun();
+			if (!b) {
+				busy = true;
+				return;
+			}
+			r = b;
+			result = r;
+			if (r.steps.length) {
+				mv?.drawPlan(r, f, showCov, showThrow);
+				buildTimeline();
+				scheduleCompare(f, areas, r);
+			}
+			return;
+		}
 		try {
 			r = runMode(f, areas, p.mode);
 		} catch (e) {
@@ -1043,6 +1094,11 @@
 					{:else}
 						<p class="hint">{p.opt ? 'The layout or settings changed since the last search, so run it again. ' : ''}Tries every pattern, its options and lane directions every 5°, area by area, and keeps the plan that uses least battery, counting driving over cleared ground twice and snow left behind three times over. Every rule still applies, and it never spins on snow. A few minutes; you can keep using the page.</p>
 					{/if}
+					<p class="overnight">
+						<a class="btn" href={SEARCH_URL} target="_blank" rel="noopener" onclick={copyForSearch}>Search overnight</a>
+						<button onclick={loadOvernight}>Load overnight result</button>
+					</p>
+					<p class="hint">{overnightMsg || 'Search overnight runs a much longer search on GitHub’s servers, up to about 5½ hours, including the free planner that builds routes move by move. Your phone can be off.'}</p>
 				{/if}
 			</div>
 		{/if}
@@ -1621,6 +1677,20 @@
 		padding: 0.6rem;
 		border: 1px solid #2c4256;
 		border-radius: 8px;
+	}
+	.overnight {
+		display: flex;
+		gap: 0.5rem;
+		flex-wrap: wrap;
+		align-items: center;
+	}
+	.overnight .btn {
+		display: inline-block;
+		padding: 0.35rem 0.7rem;
+		border: 1px solid #4a6a88;
+		border-radius: 6px;
+		color: inherit;
+		text-decoration: none;
 	}
 	.opt progress {
 		width: 100%;

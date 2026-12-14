@@ -4230,7 +4230,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				navVer++;
 				syncPose();
 			};
-			const W = P.seed ? 1 : (P.beam ?? 4),
+			const W = P.beam ?? (P.seed ? 1 : 4),
 				K = W > 1 ? 3 : 1;
 			let beam: Snap[] = [snap()];
 			const done: Snap[] = [];
@@ -4240,7 +4240,27 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				for (const b of beam) {
 					restore(b);
 					if (P.strip) {
-						const sts = strips();
+						// only the strips whose first pass is among the best next passes from here
+						const firsts = options(4);
+						const sts: Pt[][][] = [];
+						for (const o of firsts) {
+							const p0 = pool.find((x) => (x[0] === o.c.q[0] && x[1] === o.c.q[1]) || (x[0] === o.c.q[1] && x[1] === o.c.q[0]));
+							if (!p0) continue;
+							const m0 = meta.get(p0)!;
+							const same = pool.filter((x) => meta.get(x)!.di === m0.di && freshRange(x));
+							for (const sg of [1, -1]) {
+								const side = same.filter((x) => sg * (meta.get(x)!.v - m0.v) > 0.05).sort((a, b) => sg * (meta.get(a)!.v - meta.get(b)!.v));
+								// the passes right beside it, one after another (no gaps)
+								const st: Pt[][] = [o.c.q];
+								let v = m0.v;
+								for (const x of side) {
+									if (st.length >= B || Math.abs(meta.get(x)!.v - v) > s * 1.5) break;
+									st.push(x);
+									v = meta.get(x)!.v;
+								}
+								sts.push(st);
+							}
+						}
 						let n = 0;
 						for (const st of sts) {
 							restore(b);

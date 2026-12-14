@@ -1,0 +1,75 @@
+name: Overnight search
+
+# Started by hand from the Actions tab (the site's "Search overnight" button opens it).
+# Paste the layout the button copied, pick how long to search, and run. The best plan so far is
+# pushed to the search-results branch every 20 minutes and at the end; the site's
+# "Load overnight result" button reads it from there.
+on:
+  workflow_dispatch:
+    inputs:
+      layout:
+        description: Layout (paste what "Search overnight" copied)
+        required: true
+        type: string
+      minutes:
+        description: Minutes to search (up to 340)
+        required: false
+        default: '330'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: overnight-search
+  cancel-in-progress: true
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Search
+        env:
+          LAYOUT: ${{ inputs.layout }}
+          MINUTES: ${{ inputs.minutes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          m=$(printf '%s' "$MINUTES" | tr -cd 0-9)
+          m=${m:-330}
+          if [ "$m" -gt 340 ]; then m=340; fi
+          if [ "$m" -lt 5 ]; then m=5; fi
+          mkdir -p /tmp/res/out
+          printf '%s' "$LAYOUT" > /tmp/layout.json
+          publish() {
+            [ -f /tmp/res/out/latest.json ] || return 0
+            rm -rf /tmp/pub && mkdir -p /tmp/pub/out
+            cp /tmp/res/out/latest.json /tmp/pub/out/latest.json
+            (
+              cd /tmp/pub
+              git init -q -b search-results
+              git add out/latest.json
+              git -c user.name=overnight-search -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Overnight search result"
+              git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" search-results
+            ) || echo "push failed, will retry"
+          }
+          npx tsx scripts/overnight.ts /tmp/layout.json --minutes "$m" --out /tmp/res/out/latest.json &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            for _ in $(seq 120); do kill -0 "$pid" 2>/dev/null || break; sleep 10; done
+            publish
+          done
+          status=0
+          wait "$pid" || status=$?
+          publish
+          exit $status
+        shell: bash
+      - name: Done
+        run: echo "Result is on the search-results branch. Open the site and tap Load overnight result."
