@@ -216,6 +216,7 @@
 			spinFallback: p.spinFallback,
 			allow90: p.allow90 ?? false,
 			padAlways: p.padAlways ?? false,
+			spine: p.spine ?? true,
 			edgeLaps: p.edgeLaps ?? 0,
 			zoneAccess: p.zoneAccess ?? 'lane',
 			zoneRadius: (p.zoneRadius ?? 10) * FT
@@ -895,6 +896,9 @@
 			<p class="hint">The prongs use the "Tightest curve while carving spin zones" slider below. A spin needs a cleared circle about 1.6 m across, so each trident reaches about three lanes wide. After the last prong it spins in the trident and drives forward into the next lane. Where backing up a short way to cleared ground is cheaper than a trident, it does that instead, unless you tick the box below.</p>
 			<label class="check"
 				><input type="checkbox" checked={p.padAlways ?? false} onchange={(e) => setParam('padAlways', (e.currentTarget as HTMLInputElement).checked)} /> Trident at every lane end that needs one (uses more battery)</label
+			>
+			<label class="check"
+				><input type="checkbox" checked={p.spine ?? true} onchange={(e) => setParam('spine', (e.currentTarget as HTMLInputElement).checked)} /> Spine between throw lines that face each other (a 3-prong trident first, then passes across it)</label
 			>
 		{/if}
 		{#if p.mode === 'corners'}

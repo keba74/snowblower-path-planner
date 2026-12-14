@@ -758,28 +758,52 @@ export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number
 		const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * e[0] + (p[1] - a[1]) * e[1]) / L2));
 		return len(sub(p, add(a, mul(e, t))));
 	};
-	const nearT = (p: Pt) => Math.min(...tE.map(([a, b]) => sd(p, a, b))) < M + hw + 0.4;
 	const d2 = (a: Pt, b: Pt) => a[0] * b[0] + a[1] * b[1];
+	const unit = (v: Pt): Pt => mul(v, 1 / (len(v) || 1));
+	// throw sides: runs of throw edges that carry on in about the same direction
+	const E = A.outer.map((a, i) => ({ a, b: A.outer[(i + 1) % n], i }));
+	const cont = (i: number) => {
+		const e0 = E[(i - 1 + n) % n],
+			e1 = E[i];
+		return throwSet.has(e0.i) && throwSet.has(e1.i) && d2(unit(sub(e0.b, e0.a)), unit(sub(e1.b, e1.a))) > Math.cos((35 * Math.PI) / 180);
+	};
+	let st = 0;
+	while (st < n && cont(st)) st++;
+	if (st === n) st = 0;
+	const sides: { edges: [Pt, Pt][]; d: Pt; L: number }[] = [];
+	for (let k = 0; k < n; k++) {
+		const e = E[(st + k) % n];
+		if (!throwSet.has(e.i)) continue;
+		if (k > 0 && cont(e.i) && sides.length) sides[sides.length - 1].edges.push([e.a, e.b]);
+		else sides.push({ edges: [[e.a, e.b]], d: [0, 0], L: 0 });
+	}
+	for (const sdg of sides) {
+		sdg.d = unit(sub(sdg.edges[sdg.edges.length - 1][1], sdg.edges[0][0]));
+		sdg.L = sdg.edges.reduce((m, [a, b]) => m + len(sub(b, a)), 0);
+	}
+	const near = (p: Pt, sdg: { edges: [Pt, Pt][] }) => Math.min(...sdg.edges.map(([a, b]) => sd(p, a, b))) < M + hw + 0.4;
 	const Q = inset(shapeRings(A.outer, A.holes), M);
 	let best: { th: number; line: [Pt, Pt]; score: number } | null = null;
-	for (let k = 0; k < 36; k++) {
-		const th = (k * Math.PI) / 36,
-			u: Pt = [Math.cos(th), Math.sin(th)],
-			nn: Pt = [-u[1], u[0]];
-		const rows = laneSegs(Q, th, s, hw);
-		let total = 0;
-		const ok: ({ v: number; w: number; L: number } | null)[] = rows.map((row) => {
-			let lo: [Pt, Pt] | null = null;
-			for (const sg of row) {
-				total += len(sub(sg[1], sg[0]));
-				if (!lo || len(sub(sg[1], sg[0])) > len(sub(lo[1], lo[0]))) lo = sg;
-			}
-			if (!lo) return null;
-			const L = len(sub(lo[1], lo[0]));
-			// long enough to have a spine to cross and a trident at each end
-			if (L < 4 || !nearT(lo[0]) || !nearT(lo[1])) return null;
-			return { v: d2(lo[0], nn), w: (d2(lo[0], u) + d2(lo[1], u)) / 2, L };
-		});
+	// two throw sides facing each other: the lanes run straight across from one to the other
+	for (let ia = 0; ia < sides.length; ia++)
+		for (let ib = ia + 1; ib < sides.length; ib++) {
+			const SA = sides[ia],
+				SB = sides[ib];
+			if (d2(SA.d, SB.d) > -0.6) continue;
+			const axis = unit(sub(SA.d, SB.d));
+			const th = Math.atan2(axis[1], axis[0]) + Math.PI / 2,
+				u: Pt = [Math.cos(th), Math.sin(th)],
+				nn: Pt = [-u[1], u[0]];
+			const rows = laneSegs(Q, th, s, hw);
+			const ok: ({ v: number; w: number; L: number } | null)[] = rows.map((row) => {
+				let lo: [Pt, Pt] | null = null;
+				for (const sg of row) if (!lo || len(sub(sg[1], sg[0])) > len(sub(lo[1], lo[0]))) lo = sg;
+				if (!lo) return null;
+				const L = len(sub(lo[1], lo[0]));
+				// long enough to have a spine to cross and a trident at each end
+				if (L < 4 || !((near(lo[0], SA) && near(lo[1], SB)) || (near(lo[0], SB) && near(lo[1], SA)))) return null;
+				return { v: d2(lo[0], nn), w: (d2(lo[0], u) + d2(lo[1], u)) / 2, L };
+			});
 		// the longest run of lanes next to each other that qualify (a gap of one lane is fine)
 		let run: { v: number; w: number; L: number }[] = [],
 			cur: { v: number; w: number; L: number }[] = [],
@@ -795,7 +819,7 @@ export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number
 		}
 		if (cur.length > run.length) run = cur;
 		const score = run.reduce((m, q) => m + q.L, 0);
-		if (run.length < 6 || score < 0.4 * total || (best && score <= best.score)) continue;
+		if (run.length < 6 || (best && score <= best.score)) continue;
 		// straight line w = a + b v through the middles
 		const N = run.length,
 			mv = run.reduce((m, q) => m + q.v, 0) / N,
@@ -811,7 +835,7 @@ export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number
 		const v0 = Math.min(...run.map((q) => q.v)) - s / 2,
 			v1 = Math.max(...run.map((q) => q.v)) + s / 2;
 		best = { th, line: [at(v0), at(v1)], score };
-	}
+		}
 	return best && { th: best.th, line: best.line };
 }
 
@@ -3827,7 +3851,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const names = ['Spine: middle prong', 'Spine: prong beside it', 'Spine: prong on the other side'];
 			const extra: Pt[][] = [];
 			spinePasses.forEach((q, k) => {
-				const r = reach(ord(q), Rz, false, 0.08) ?? reach(ord(q), Rz) ?? reach(ord(q).slice().reverse(), Rz);
+				let r = reach(ord(q), Rz, false, 0.08) ?? reach(ord(q), Rz);
+				// no way onto it: a straight drive out to its near end, and a spin zone carved there first
+				if (!r && k === 0) {
+					const Z = ord(q)[0];
+					if (!spinIn(Z)) {
+						const tr = approach(Z);
+						if (tr && fan(Z, tr)) spots.push(Z);
+					} else spots.push(Z);
+					r = reach(ord(q), Rz, false, 0.08) ?? reach(ord(q), Rz);
+				}
+				r ??= reach(ord(q).slice().reverse(), Rz);
 				if (!r) return;
 				apply(r.steps);
 				syncPose();
@@ -3845,7 +3879,6 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				syncPose();
 				green(r.pts, 'Spine: clearing what is left');
 			}
-			lastPlow = null;
 			syncPose();
 		}
 
