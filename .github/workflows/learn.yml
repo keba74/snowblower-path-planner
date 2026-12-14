@@ -1,0 +1,70 @@
+name: Teach the free planner
+
+# Started by hand from the Actions tab. Trains the free planner's model on random driveway shapes,
+# carrying on from the model saved last time, and pushes the model to the learning branch every
+# 20 minutes and at the end. The site loads it from there.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes to train (up to 340)
+        required: false
+        default: '330'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: learn
+  cancel-in-progress: false
+
+jobs:
+  learn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Train
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -u
+          m=$(printf '%s' "$MINUTES" | tr -cd 0-9)
+          m=${m:-330}
+          if [ "$m" -gt 340 ]; then m=340; fi
+          if [ "$m" -lt 5 ]; then m=5; fi
+          mkdir -p /tmp/res/out
+          # carry on from the last model, if there is one
+          curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/learning/out/free-model.json" -o /tmp/prev.json || rm -f /tmp/prev.json
+          publish() {
+            [ -f /tmp/res/out/free-model.json ] || return 0
+            rm -rf /tmp/pub && mkdir -p /tmp/pub/out
+            cp /tmp/res/out/free-model.json /tmp/pub/out/free-model.json
+            (
+              cd /tmp/pub
+              git init -q -b learning
+              git add out/free-model.json
+              git -c user.name=free-planner-training -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Free planner model"
+              git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" learning
+            ) || echo "push failed, will retry"
+          }
+          prev=()
+          [ -f /tmp/prev.json ] && prev=(--model /tmp/prev.json)
+          npx tsx scripts/learn.ts --minutes "$m" "${prev[@]}" --out /tmp/res/out/free-model.json &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            for _ in $(seq 120); do kill -0 "$pid" 2>/dev/null || break; sleep 10; done
+            publish
+          done
+          status=0
+          wait "$pid" || status=$?
+          publish
+          exit $status

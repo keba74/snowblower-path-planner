@@ -69,7 +69,26 @@ export interface PlanOptions {
 	spine?: boolean;
 	/** internal: the spine's middle line, found by findSpine */
 	spineLine?: [Pt, Pt];
+	/** free search: a learned model that scores the next pass and guesses what the snow left will take */
+	model?: FreeModel;
+	/** free search: told, for the finished route, what was on offer at each step and what it took */
+	record?: (r: FreeRecord) => void;
 }
+
+/** Free search's learned model: weights on the features of a next pass (lower score is taken first)
+ *  and on the features of the snow left (a guess of the driving it still takes, in metres). */
+export interface FreeModel {
+	w: number[];
+	v: number[];
+}
+export interface FreeRecord {
+	steps: { cand: number[][]; pick: number; state: number[]; costAt: number }[];
+	cost: number;
+}
+/** what the hand-made rule weighs: its own cost per metre of snow (log), and a little bonus for
+ *  going on beside the last pass; the rest start at nothing for the learning to set */
+export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0];
+export const FREE_V0 = [1.8, 0, 0, 0, 0];
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
 
@@ -4095,10 +4114,20 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			let lastU: Pt | null = null;
 			type C = { q: Pt[]; fresh: number; key: number };
-			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number };
+			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number; f: number[] };
+			const Wt = P.model?.w ?? FREE_W0,
+				Vt = P.model?.v ?? FREE_V0;
+			const snowLeft = () => {
+				let n = 0;
+				for (let k = 0; k < E.ins.length; k++) if (E.ins[k] && E.clr[k] < 0) n++;
+				return n * E.cell * E.cell;
+			};
+			/** what was on offer at the last options() call, for the record */
+			let offered: number[][] = [];
 			/** the next passes worth taking from here, best first */
 			const options = (k: number): Pick[] => {
 				syncPose();
+				const snow = snowLeft();
 				const cs: C[] = [];
 				for (let i = pool.length - 1; i >= 0; i--) {
 					let any = false;
@@ -4118,7 +4147,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				// the few that look cheapest; further down the list only while none of those can be reached
 				for (const [ci, c] of cs.entries()) {
 					if (ci >= 14 && (out.length || ci >= 200)) break;
-					const r = reach(c.q, R, true) ?? reach(c.q, R);
+					const rd = reach(c.q, R, true),
+						r = rd ?? reach(c.q, R);
 					if (!r) continue;
 					const fr = freshRange(r.pts);
 					if (!fr) continue;
@@ -4142,10 +4172,33 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					// keeping on with the pass beside the last one (the way a person would) is a little
 					// favoured, so it doesn't leave slivers between passes in different directions
 					const u = sub(c.q[c.q.length - 1], c.q[0]),
-						side = lastU && Math.abs(dot2(lastU, u) / (len(u) || 1)) > 0.97 && len(sub(c.q[0], pose.p)) < 2.5 ? 0.7 : 1;
-					out.push({ c, r, eff: ((r.cost + fr[1] + back) / got) * side * (1 + noise * rnd()) });
+						par = lastU ? Math.abs(dot2(lastU, u) / (len(u) || 1)) : 0,
+						side = par > 0.97 && len(sub(c.q[0], pose.p)) < 2.5 ? 1 : 0;
+					// the features the learning weighs (FREE_W0 gives the hand-made rule)
+					const pL = Math.max(0.1, polyLen(r.pts)),
+						dA = Dat(r.pts[0]),
+						dB = Dat(r.pts[r.pts.length - 1]),
+						dM = Dat(pointAt(r.pts, pL / 2).p);
+					const fin = (x: number) => (Number.isFinite(x) ? x : 0);
+					const f = [
+						Math.log((r.cost + fr[1] + back) / got),
+						side,
+						Math.log1p(r.cost),
+						Math.log1p(back),
+						Math.log1p(got),
+						Math.min(1, (got * s) / Math.max(0.5, snow)),
+						par,
+						Math.min(3, fin(dM) / 10),
+						Math.max(-1, Math.min(1, fin(dB - dA) / pL)),
+						rd ? 1 : 0
+					];
+					let sc = 0;
+					for (let i = 0; i < f.length; i++) sc += (Wt[i] ?? 0) * f[i];
+					out.push({ c, r, eff: sc + Math.log1p(noise * rnd()), f });
 				}
-				return out.sort((x, y) => x.eff - y.eff).slice(0, k);
+				out.sort((x, y) => x.eff - y.eff);
+				offered = out.map((o) => o.f);
+				return out.slice(0, k);
 			};
 			/** Strips: in each direction, the pass with snow nearest to where it is, and the next few beside it */
 			const B = P.strip ?? 4;
@@ -4181,7 +4234,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						if (r && (!best || r.cost < best.r.cost)) best = { q: x, r };
 					}
 					if (!best) continue;
-					take({ c: { q: best.q, fresh: 0, key: 0 }, r: best.r, eff: 0 });
+					take({ c: { q: best.q, fresh: 0, key: 0 }, r: best.r, eff: 0, f: [] });
 					any = true;
 				}
 				return any;
@@ -4204,16 +4257,30 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			};
 			// Beam search: keep the few best part-made routes, each grown by its best next passes, judged
 			// by the driving so far plus what the snow left will take at least.
-			type Snap = { E: Int32Array; Ef: Int32Array; raw: Step[]; spots: Pt[]; hop: Pt[][]; lastPlow: Pt[] | null; lastU: Pt | null; pool: Pt[][]; cost: number; h: number };
-			const snap = (): Snap => {
+			type Hist = FreeRecord['steps'][number];
+			type Snap = { E: Int32Array; Ef: Int32Array; raw: Step[]; spots: Pt[]; hop: Pt[][]; lastPlow: Pt[] | null; lastU: Pt | null; pool: Pt[][]; cost: number; h: number; g: number[]; hist: Hist[] };
+			const snap = (hist: Hist[] = []): Snap => {
 				let cost = 0;
 				for (const st of raw) cost += st.kind === 'pivot' ? QUARTER : polyLen(st.pts);
-				let left0 = 0;
-				for (let k = 0; k < E.ins.length; k++) if (E.ins[k] && E.clr[k] < 0) left0++;
-				// what the snow left takes at least: plowing it at a pass width, plus as much again to get
-				// round (lanes take about twice the plowing)
-				const h = ((left0 * E.cell * E.cell) / s) * 1.8;
-				return { E: E.clr.slice(), Ef: Ef.clr.slice(), raw: raw.slice(), spots: spots.slice(), hop: hopDrives.slice(), lastPlow, lastU, pool: pool.slice(), cost, h };
+				// the snow left: its area, the length of its edge against cleared ground, how far it is
+				// to the nearest pass still to plow, and how many there are
+				let left0 = 0,
+					edge = 0;
+				const nx = E.nx;
+				for (let k = 0; k < E.ins.length; k++)
+					if (E.ins[k] && E.clr[k] < 0) {
+						left0++;
+						for (const k2 of [k - 1, k + 1, k - nx, k + nx]) if (k2 >= 0 && k2 < E.ins.length && E.ins[k2] && E.clr[k2] >= 0) edge++;
+					}
+				syncPose();
+				let near = Infinity;
+				for (const q of pool) near = Math.min(near, len(sub(q[0], pose.p)), len(sub(q[q.length - 1], pose.p)));
+				const g = [(left0 * E.cell * E.cell) / s, edge * E.cell, Number.isFinite(near) ? near : 0, pool.length / 10, left0 ? 1 : 0];
+				// what the snow left takes at least: by hand, plowing it at a pass width plus as much again
+				// to get round (lanes take about twice the plowing); or the learned guess
+				let h = 0;
+				for (let i = 0; i < g.length; i++) h += (Vt[i] ?? 0) * g[i];
+				return { E: E.clr.slice(), Ef: Ef.clr.slice(), raw: raw.slice(), spots: spots.slice(), hop: hopDrives.slice(), lastPlow, lastU, pool: pool.slice(), cost, h: Math.max(0, h), g, hist };
 			};
 			const restore = (x: Snap) => {
 				E.clr.set(x.E);
@@ -4235,6 +4302,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			let beam: Snap[] = [snap()];
 			const done: Snap[] = [];
 			const f = (x: Snap) => x.cost + x.h;
+			/** a finished route: the snow it couldn't get to counts at eight times what plowing it would
+			 *  take, not at the guess of the work left, so a route never wins by giving up early */
+			const finish = (x: Snap) => {
+				x.h = 8 * x.g[0];
+				done.push(x);
+			};
 			for (let guard = 0; guard < 2000 && beam.length; guard++) {
 				const next: Snap[] = [];
 				for (const b of beam) {
@@ -4268,19 +4341,20 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							next.push(snap());
 							n++;
 						}
-						if (!n) done.push(b);
+						if (!n) finish(b);
 						continue;
 					}
 					const opts = options(K);
 					// nothing more it can get to: a finished route
 					if (!opts.length) {
-						done.push(b);
+						finish(b);
 						continue;
 					}
+					const cand = offered;
 					for (const o of opts) {
 						restore(b);
 						take(o);
-						next.push(snap());
+						next.push(snap(P.record ? [...b.hist, { cand, pick: cand.indexOf(o.f), state: b.g, costAt: b.cost }] : b.hist));
 					}
 				}
 				next.sort((x, y) => f(x) - f(y));
@@ -4290,6 +4364,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			const best = (done.length ? done : beam).reduce((x, y) => (f(y) < f(x) ? y : x));
 			restore(best);
+			P.record?.({ steps: best.hist, cost: f(best) });
 		}
 
 		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);

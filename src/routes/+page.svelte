@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import 'leaflet/dist/leaflet.css';
-	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step } from '../lib/planner';
+	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step, type FreeModel, type PlanOptions } from '../lib/planner';
+	import { startModel } from '../lib/learn';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { describe as describeOpt } from '../lib/optimise';
 	import { optsOf, optSigOf, planInput, searchInput, sigHash } from '../lib/sitecalc';
@@ -219,29 +220,56 @@
 		fx?.draw(0, 1);
 	}
 	type Mode = Params['mode'];
-	// ---------- the best found plan: worked out in a worker (a free search plan can take minutes) ----------
-	let bestCache: { key: string; r: RunResult } | null = null;
-	let bestPending = '';
+	// ---------- heavy plans (Best found, and the learned planner): worked out in a worker ----------
+	type Heavy = 'best' | 'free';
+	const heavyCache: Record<Heavy, { key: string; r: RunResult } | null> = { best: null, free: null };
+	const heavyPending: Record<Heavy, string> = { best: '', free: '' };
 	let runWorker: Worker | null = null;
-	const bestKey = () => optSig + JSON.stringify(p.opt?.areaOpts ?? {});
-	/** the best found plan if it's worked out already; otherwise starts working it out and returns null */
-	function bestRun(): RunResult | null {
-		const key = bestKey();
-		if (bestCache?.key === key) return bestCache.r;
-		if (bestPending === key) return null;
+	/** the learned model for the free planner, from the training on GitHub (null: not loaded yet) */
+	let learned = $state.raw<{ model: FreeModel; rounds: number; shapes: number; ratio: number; updated: string } | null>(null);
+	const LEARN_URL = 'https://raw.githubusercontent.com/keba74/snowblower-path-planner/learning/out/free-model.json';
+	async function loadLearned() {
+		try {
+			const r = await fetch(`${LEARN_URL}?t=${Math.floor(Date.now() / 600000)}`, { cache: 'no-store' });
+			if (!r.ok) throw new Error(String(r.status));
+			const j = await r.json();
+			if (!Array.isArray(j?.model?.w)) throw new Error('no model');
+			learned = { model: j.model, rounds: j.rounds ?? 0, shapes: j.shapes ?? 0, ratio: j.test?.ratio ?? NaN, updated: j.updated ?? '' };
+		} catch {
+			// no training yet: the hand-made rule the training starts from
+			learned = { model: startModel(), rounds: 0, shapes: 0, ratio: NaN, updated: '' };
+		}
+		if (p.mode === 'free') replan();
+	}
+	function heavyOpts(kind: Heavy): Record<string, Partial<PlanOptions>> | null {
+		if (kind === 'best') return optOk ? ($state.snapshot(p.opt!.areaOpts) as Record<string, Partial<PlanOptions>>) : null;
+		if (!learned) return null;
+		return Object.fromEntries(runIds.map((id) => [id, { mode: 'free' as const, model: learned!.model, beam: 4, freeTries: 2 }]));
+	}
+	const heavyKey = (kind: Heavy) => kind + optSig + JSON.stringify(heavyOpts(kind));
+	/** a heavy plan if it's worked out already; otherwise starts working it out and returns null */
+	function heavyRun(kind: Heavy): RunResult | null {
+		const ao = heavyOpts(kind);
+		if (!ao) return null;
+		const key = heavyKey(kind);
+		if (heavyCache[kind]?.key === key) return heavyCache[kind]!.r;
+		if (heavyPending[kind] === key) return null;
 		const inp = planInput($state.snapshot(S) as SiteState);
-		if (!inp || !optOk) return null;
-		bestPending = key;
-		runWorker ??= new Worker(new URL('../lib/opt.worker.ts', import.meta.url), { type: 'module' });
-		runWorker.onmessage = (e) => {
-			if (e.data.type !== 'run') return;
-			bestPending = '';
-			bestCache = { key: e.data.key, r: e.data.result };
-			if (e.data.key !== bestKey()) return;
-			if (p.mode === 'best') replan();
-			else compare = compare.map((c) => (c.k === 'best' ? { ...c, s: e.data.result.steps.length ? e.data.result.stats : null } : c));
-		};
-		runWorker.postMessage({ type: 'run', key, areaOpts: $state.snapshot(p.opt!.areaOpts), ...inp });
+		if (!inp) return null;
+		heavyPending[kind] = key;
+		if (!runWorker) {
+			runWorker = new Worker(new URL('../lib/opt.worker.ts', import.meta.url), { type: 'module' });
+			runWorker.onmessage = (e) => {
+				if (e.data.type !== 'run') return;
+				const k: Heavy = e.data.kind;
+				heavyPending[k] = '';
+				heavyCache[k] = { key: e.data.key, r: e.data.result };
+				if (e.data.key !== heavyKey(k)) return;
+				if (p.mode === k) replan();
+				else compare = compare.map((c) => (c.k === k ? { ...c, s: e.data.result.steps.length ? e.data.result.stats : null } : c));
+			};
+		}
+		runWorker.postMessage({ type: 'run', kind, key, areaOpts: ao, ...inp });
 		return null;
 	}
 	function runMode(f: LocalFrame, areas: AreaState[], mode: Mode): RunResult {
@@ -340,6 +368,7 @@
 		{ k: 'twostep', label: 'Two-step' },
 		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'trident', label: 'Trident turns (experiment)' },
+		{ k: 'free', label: 'Learned planner (experiment)' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
 	let zonePlans: CorridorPlan[] | null = null;
@@ -366,8 +395,8 @@
 			if (!m) return;
 			cmpTimer = setTimeout(() => {
 				let st: RunResult['stats'] | null = null;
-				if (m.k === 'best') {
-					const b = bestRun();
+				if (m.k === 'best' || m.k === 'free') {
+					const b = heavyRun(m.k);
 					st = b && b.steps.length ? b.stats : null;
 					if (b) compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
 					return next();
@@ -407,8 +436,8 @@
 		} else preview = [];
 		showZoneAreas();
 		let r: RunResult;
-		if (p.mode === 'best' && optOk) {
-			const b = bestRun();
+		if ((p.mode === 'best' && optOk) || p.mode === 'free') {
+			const b = heavyRun(p.mode);
 			if (!b) {
 				busy = true;
 				return;
@@ -757,6 +786,7 @@
 
 	onMount(() => {
 		let cancelled = false;
+		loadLearned();
 		(async () => {
 			const L = (await import('leaflet')).default;
 			if (cancelled) return;
