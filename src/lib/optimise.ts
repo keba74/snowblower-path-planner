@@ -107,15 +107,20 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			yield { done, total, trying: `${name(id)}: ${describe(o)}`, best };
 		}
 		// the lowest score, never with a spin on snow (where anything without one was found)
+		// and clearing this area within 1% of the most any try cleared, so it can't save battery by
+		// leaving snow
 		const pick = () => {
 			if (!tried.length) return null;
-			const clean = tried.filter((t) => t.r.bad === 0);
-			return (clean.length ? clean : tried).reduce((x, y) => (y.r.score < x.r.score ? y : x));
+			const clean0 = tried.filter((t) => t.r.bad === 0),
+				pool = clean0.length ? clean0 : tried;
+			const floor = Math.max(...pool.map((t) => t.r.cov.get(id) ?? 0)) - 0.01;
+			return pool.filter((t) => (t.r.cov.get(id) ?? 0) >= floor).reduce((x, y) => (y.r.score < x.r.score ? y : x));
 		};
 		// 1. every pattern, as it picks things itself
 		for (const mode of ['lanes', 'trident', 'corners', 'zones', 'twostep', 'curves', 'spin'] as const) yield* tryOne({ mode });
 		// 2. the pattern-specific switches on the best two patterns
-		const top = [...new Set(tried.slice().sort((a, b) => a.r.score - b.r.score).map((t) => t.o.mode))].slice(0, 3);
+		const floor0 = Math.max(...tried.map((t) => t.r.cov.get(id) ?? 0)) - 0.01;
+		const top = [...new Set(tried.filter((t) => (t.r.cov.get(id) ?? 0) >= floor0 - 0.02).sort((a, b) => a.r.score - b.r.score).map((t) => t.o.mode))].slice(0, 3);
 		for (const mode of top) {
 			if (mode === 'trident') {
 				for (const z of zrs) yield* tryOne({ mode, zoneRadius: z });
@@ -126,7 +131,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			if (mode === 'twostep') yield* tryOne({ mode, zoneAccess: inp.opts.zoneAccess === 'own' ? 'lane' : 'own' });
 		}
 		// 3. the lane direction, every 5°, for the best setting of each of the best three patterns
-		const bestOf = (mode: string) => tried.filter((t) => t.o.mode === mode && t.r.bad === 0).reduce<(typeof tried)[number] | null>((x, y) => (!x || y.r.score < x.r.score ? y : x), null);
+		const bestOf = (mode: string) => tried.filter((t) => t.o.mode === mode && t.r.bad === 0 && (t.r.cov.get(id) ?? 0) >= floor0).reduce<(typeof tried)[number] | null>((x, y) => (!x || y.r.score < x.r.score ? y : x), null);
 		for (const mode of top) {
 			if (!LANE_LIKE.has(mode!)) continue;
 			const bm = bestOf(mode!);
