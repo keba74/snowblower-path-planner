@@ -14,7 +14,7 @@ import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStr
 import { splitParts, laneSegs, growPart, corridorPlan, type CorridorPlan } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free';
 
 export interface Area {
 	outer: Pt[];
@@ -55,6 +55,16 @@ export interface PlanOptions {
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
+	/** Trident turns: the old turning pad at the entry instead of a trident at the end of the drive in */
+	entryPad?: boolean;
+	/** free search: which try this is (0: no randomness) */
+	seed?: number;
+	/** free search: how many tries */
+	freeTries?: number;
+	/** free search: how many part-made routes it keeps going at once */
+	beam?: number;
+	/** free search: plan strips of this many side-by-side passes at a time (0: single passes) */
+	strip?: number;
 	/** trident turns: a spine between throw lines on two sides (default on) */
 	spine?: boolean;
 	/** internal: the spine's middle line, found by findSpine */
@@ -840,6 +850,14 @@ export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number
 }
 
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
+	if (opts.mode === 'free' && opts.seed === undefined) {
+		// several tries, the first without randomness; keep the cheapest that clears about as much as any
+		const rs = Array.from({ length: Math.max(1, opts.freeTries ?? 4) }, (_, i) => planOne(area, entry, { ...opts, seed: i }, dock)).filter((x): x is PlanResult => !('error' in x));
+		if (!rs.length) return planOne(area, entry, { ...opts, seed: 0 }, dock);
+		const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
+		const covMax = Math.max(...rs.map((x) => x.stats.coverage));
+		return rs.filter((x) => x.stats.coverage >= covMax - 0.01).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+	}
 	if (opts.mode === 'corners' || opts.mode === 'trident') {
 		// where the parts and corridors can't be reached, the area is planned as straight lanes instead
 		if (opts.mode === 'trident' && opts.laneDir === undefined && opts.spine !== false && !opts.spineLine) {
@@ -848,7 +866,7 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const sp = findSpine({ outer: area.outer, holes: area.holes ?? [] }, new Set(area.throwEdges ?? []), P0.width - P0.overlap, P0.width / 2, P0.margin);
 			if (sp) {
 				const rs = planOne(area, entry, { ...opts, laneDir: sp.th, spineLine: sp.line }, dock);
-				if (!('error' in rs) && rs.stats.coverage >= 0.9) return rs;
+				if (!('error' in rs) && rs.stats.coverage >= 0.95) return rs;
 			}
 		}
 		let r = planOne(area, entry, opts, dock);
@@ -861,9 +879,11 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					(x): x is PlanResult => !('error' in x)
 				);
 			const rs = tries(opts, r);
+			// and with the old turning pad at the entry, where the trident at the end of the drive in leaves parts it can't get to
+			if (!opts.entryPad) rs.push(...tries({ ...opts, entryPad: true }));
 			// tridents only where they beat backing out, unless that leaves snow it can't get to: then a
 			// trident at every lane end that needs one
-			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }));
+			if (!rs.length || Math.max(...rs.map((x) => x.stats.coverage)) < 0.95) rs.push(...tries({ ...opts, padAlways: true }), ...(opts.entryPad ? [] : tries({ ...opts, padAlways: true, entryPad: true })));
 			if (rs.length) {
 				const effort = (x: PlanResult) => x.stats.plowD + x.stats.revD + x.stats.trD + x.stats.turns * 3 * FT;
 				const covMax = Math.max(...rs.map((x) => x.stats.coverage));
@@ -910,9 +930,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const P: PlanOptions = { ...DEFAULTS, ...opts };
 	const laneLike = P.mode === 'lanes' || P.mode === 'zones' || P.mode === 'twostep' || P.mode === 'corners' || P.mode === 'trident';
 	/** Fewest spin zones: corner zones and corridors across the parts' ends first, then the lanes between */
-	const corners = P.mode === 'corners' || P.mode === 'trident';
+	const corners = P.mode === 'corners' || P.mode === 'trident' || P.mode === 'free';
+	/** Free search: no set pattern; pass by pass, whichever plows the most fresh snow for the driving */
+	const freeMode = P.mode === 'free';
 	/** Trident turns: back-and-forth lanes like the ideal, with a fork plowed at each lane end to turn in */
 	const trident = P.mode === 'trident';
+	/** Trident turns without a turning pad: plow straight in and make a trident at the end of the drive in */
+	const noPad = trident && !P.entryPad;
 	/** Two-step: spin zones first, then lanes in the order that drives least over cleared ground */
 	const twoStep = P.mode === 'twostep';
 	/** Ideal reference: plain back-and-forth lanes, turning 90° anywhere as if it never got stuck */
@@ -1550,7 +1574,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	}
 	// Optimized lanes: two short widening passes beside the entry spine make a spin spot for much
 	// less driving than a fan of pad ribs, where they fit.
-	if (laneLike) {
+	// (Trident turns: no turning pad; it plows straight in and turns with a trident at the end)
+	if (laneLike && !noPad) {
 		const sp = entrySpine!;
 		const sLen = 2 * R * Math.sin(Math.acos(Math.max(-1, 1 - s / (2 * R))));
 		const from = Math.min(0.5, sp.len / 4);
@@ -1570,7 +1595,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 	}
 	// Widen the start until there is room to spin: try gentle pad ribs, longer each time.
-	for (const [Lp, angDeg] of hubD >= 0 ? [] : [
+	for (const [Lp, angDeg] of hubD >= 0 || noPad ? [] : [
 		[P.pad, 30],
 		[P.pad * 1.5, 30],
 		[P.pad * 1.5, 45],
@@ -1589,7 +1614,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			break;
 		}
 	}
-	if (hubD < 0)
+	if (hubD < 0 && !noPad)
 		warnings.push('There is no room to spin near the entry, so new spines and corridors can only branch off the entry spine on gentle curves. Try a bigger turning pad or a smaller curve radius.');
 	const roots: PNode[] = [];
 	const used = new Set<string>();
@@ -1601,7 +1626,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let added = 0;
 	// Fewest spin zones: the entry spine widened into a corridor, so it can turn anywhere along it
 	// onto the lanes and outer lanes that cross it
-	if (corners && hubD >= 0 && entrySpine) commit(() => corridorSides(entrySpine!));
+	if (corners && !noPad && hubD >= 0 && entrySpine) commit(() => corridorSides(entrySpine!));
 	if ((P.mode === 'zones' || twoStep) && hubD >= 0) zonesSkeleton(rot - Math.PI / 2);
 	else if (P.mode === 'lanes' && hubD >= 0) {
 		// a corridor straight across through the turning pad, lanes off it both ways...
@@ -2650,7 +2675,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	 * same to the other side and a little further back, until there is room to spin. Only when backing
 	 * out would cost more than the fork is likely to.
 	 */
-	function forkPad(track: Pt[]) {
+	function forkPad(track: Pt[], force = false) {
 		const L = polyLen(track);
 		if (L < 1.5) return;
 		const room = () => {
@@ -2799,7 +2824,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					best = { plan, cost, d, sg, score: cost / k };
 				}
 		}
-		if (!best || best.score > FORK_MAX || (!P.padAlways && best.cost >= backCost)) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
 		let at = L,
@@ -3533,7 +3558,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 
 	// ----- fewest spin zones: make room first (green), then the lanes between the corridors (red) -----
 	function cornersRun() {
-		const cp = trident ? tridentPlan() : corridorPlan(inset(rings0, M), s, hw, 2 * hw + 2 * s, halfFoot, 1.5, 2.5, 4, false);
+		const cp: CorridorPlan = freeMode
+			? { th: 0, parts: [], corridors: [], zones: [], setup: [], setupKind: [], lanes: [], full: [], stubs: [], groups: [], laneRun: [], stubRun: [] }
+			: trident
+				? tridentPlan()
+				: corridorPlan(inset(rings0, M), s, hw, 2 * hw + 2 * s, halfFoot, 1.5, 2.5, 4, false);
 		// carving the zones and corridors may use tighter curves than the lanes
 		const Rz = Math.min(R, P.zoneRadius ?? R);
 		type Sg = { pts: Pt[]; label: string; stage: number; tint?: 'green' | 'red'; run?: number; li?: number };
@@ -3546,6 +3575,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// wherever it has spun already
 		const spots: Pt[] = [hub];
 		if (entrySpine) for (let d = 0; d <= entrySpine.len; d += 0.3) spots.push(pointAt(entrySpine.pts, d).p);
+		// room a trident made before this (Trident turns: at the end of the drive in)
+		spots.push(...forkSpots.splice(0));
 		// how to get to a drive: straight there over cleared ground, or from a spot it can spin on on
 		// the drive's line, behind it (plowing the snow on the way) or partway along it (plowing on from
 		// there and leaving the stretch behind for later, the other way). A spot up to half a pass to
@@ -4031,7 +4062,218 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				corridor(leftG.splice(bi, 1)[0], bz);
 			}
 		}
+		// ----- free search: no set pattern -----
+		// A pool of straight passes in every direction (every 15°, a pass apart). Each time, of the few
+		// that look cheapest, the one with the least driving (getting there plus plowing) per metre of
+		// fresh snow it clears. Every move is a legal one: getting there is by reach(), which only
+		// drives forward on fresh snow, backs up along its own track and spins on cleared ground.
+		function freeLoop() {
+			let seed = (P.seed ?? 0) * 2654435761 + 1;
+			const rnd = () => {
+				seed = (seed + 0x6d2b79f5) | 0;
+				let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+				x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+				return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+			};
+			const noise = P.seed ? 0.35 : 0,
+				off = P.seed ? rnd() * 15 : 0,
+				forks = !!P.seed && rnd() < 0.5;
+			const Q = inset(rings0, M);
+			let pool: Pt[][] = [];
+			/** each pass's direction (index) and across position, for the strips */
+			const meta = new Map<Pt[], { di: number; v: number }>();
+			for (let d = 0, di = 0; d < 180; d += 15, di++) {
+				const th = ((d + off) * Math.PI) / 180,
+					nn: Pt = [-Math.sin(th), Math.cos(th)];
+				for (const line of laneSegs(Q, th, s, hw))
+					for (const [a, b] of line)
+						if (len(sub(b, a)) > 0.6) {
+							const q: Pt[] = [a, b];
+							pool.push(q);
+							meta.set(q, { di, v: dot2(mul(add(a, b), 0.5), nn) });
+						}
+			}
+			let lastU: Pt | null = null;
+			type C = { q: Pt[]; fresh: number; key: number };
+			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number };
+			/** the next passes worth taking from here, best first */
+			const options = (k: number): Pick[] => {
+				syncPose();
+				const cs: C[] = [];
+				for (let i = pool.length - 1; i >= 0; i--) {
+					let any = false;
+					for (const q of [pool[i], pool[i].slice().reverse()]) {
+						const fr = freshRange(q);
+						if (!fr || fr[1] - fr[0] < 0.4) continue;
+						any = true;
+						const fresh = (fr[1] - fr[0]) * freshShare(E, slice(q, fr[0], fr[1]), hw).share;
+						if (fresh < 0.3) continue;
+						const lb = len(sub(q[0], pose.p));
+						cs.push({ q, fresh, key: ((lb + fr[1]) / fresh) * (1 + noise * rnd()) });
+					}
+					if (!any) pool.splice(i, 1);
+				}
+				cs.sort((x, y) => x.key - y.key);
+				const out: Pick[] = [];
+				// the few that look cheapest; further down the list only while none of those can be reached
+				for (const [ci, c] of cs.entries()) {
+					if (ci >= 14 && (out.length || ci >= 200)) break;
+					const r = reach(c.q, R, true) ?? reach(c.q, R);
+					if (!r) continue;
+					const fr = freshRange(r.pts);
+					if (!fr) continue;
+					const got = (fr[1] - fr[0]) * freshShare(E, slice(r.pts, fr[0], fr[1]), hw).share;
+					if (got < 0.3) continue;
+					// and getting out again: with the pass plowed (trial marks), back up only as far as the
+					// first spot it can spin on, or all the way out where there is none
+					E.gen++;
+					Ef.gen++;
+					const pl = slice(r.pts, 0, fr[1]);
+					stamp(E, pl, hw - 0.5 * E.cell, 1, true);
+					stamp(Ef, pl, hw, 1, true);
+					let back = fr[1] - fr[0];
+					for (let d = 0; d <= fr[1] - fr[0]; d += 0.2)
+						if (spinIn(pointAt(pl, fr[1] - d).p)) {
+							back = d;
+							break;
+						}
+					E.gen++;
+					Ef.gen++;
+					// keeping on with the pass beside the last one (the way a person would) is a little
+					// favoured, so it doesn't leave slivers between passes in different directions
+					const u = sub(c.q[c.q.length - 1], c.q[0]),
+						side = lastU && Math.abs(dot2(lastU, u) / (len(u) || 1)) > 0.97 && len(sub(c.q[0], pose.p)) < 2.5 ? 0.7 : 1;
+					out.push({ c, r, eff: ((r.cost + fr[1] + back) / got) * side * (1 + noise * rnd()) });
+				}
+				return out.sort((x, y) => x.eff - y.eff).slice(0, k);
+			};
+			/** Strips: in each direction, the pass with snow nearest to where it is, and the next few beside it */
+			const B = P.strip ?? 4;
+			const strips = (): Pt[][][] => {
+				syncPose();
+				const live0 = pool.filter((q) => {
+					const fr = freshRange(q);
+					return fr && fr[1] - fr[0] >= 0.4;
+				});
+				const out: Pt[][][] = [];
+				const dis = [...new Set(live0.map((q) => meta.get(q)!.di))];
+				for (const di of dis) {
+					const ls = live0.filter((q) => meta.get(q)!.di === di).sort((x, y) => meta.get(x)!.v - meta.get(y)!.v);
+					const near = (q: Pt[]) => Math.min(len(sub(q[0], pose.p)), len(sub(q[1], pose.p)));
+					const i0 = ls.reduce((bi, q, i) => (near(q) < near(ls[bi]) ? i : bi), 0);
+					for (const sg of [1, -1]) {
+						const st: Pt[][] = [];
+						for (let i = i0; i >= 0 && i < ls.length && st.length < B; i += sg) st.push(ls[i]);
+						if (st.length) out.push(st);
+					}
+				}
+				return out;
+			};
+			/** run a strip, pass by pass, each from whichever end it gets to more cheaply; false if none could be */
+			const runStrip = (st: Pt[][]): boolean => {
+				let any = false;
+				for (const q of st) {
+					syncPose();
+					const opts2 = [q, q.slice().reverse()].filter((x) => freshRange(x));
+					let best: { q: Pt[]; r: NonNullable<ReturnType<typeof reach>> } | null = null;
+					for (const x of opts2) {
+						const r = reach(x, R, true) ?? reach(x, R);
+						if (r && (!best || r.cost < best.r.cost)) best = { q: x, r };
+					}
+					if (!best) continue;
+					take({ c: { q: best.q, fresh: 0, key: 0 }, r: best.r, eff: 0 });
+					any = true;
+				}
+				return any;
+			};
+			const take = (pick: Pick) => {
+				apply(pick.r.steps);
+				for (const st of pick.r.steps) if (st.kind === 'pivot') spots.push(st.at!);
+				for (let d = 0, L = polyLen(pick.r.pts); d <= L; d += 0.3) spots.push(pointAt(pick.r.pts, d).p);
+				hopDrives.push(pick.r.pts);
+				const plowed = plowFresh(pick.r.pts, 'Free pass', false, false, false);
+				const u = sub(pick.c.q[pick.c.q.length - 1], pick.c.q[0]);
+				lastU = mul(u, 1 / (len(u) || 1));
+				lastPlow = plowed ? slice(pick.r.pts, 0, plowed.d1) : null;
+				if (forks && lastPlow) {
+					syncPose();
+					forkPad(lastPlow);
+					spots.push(...forkSpots.splice(0));
+				}
+				syncPose();
+			};
+			// Beam search: keep the few best part-made routes, each grown by its best next passes, judged
+			// by the driving so far plus what the snow left will take at least.
+			type Snap = { E: Int32Array; Ef: Int32Array; raw: Step[]; spots: Pt[]; hop: Pt[][]; lastPlow: Pt[] | null; lastU: Pt | null; pool: Pt[][]; cost: number; h: number };
+			const snap = (): Snap => {
+				let cost = 0;
+				for (const st of raw) cost += st.kind === 'pivot' ? QUARTER : polyLen(st.pts);
+				let left0 = 0;
+				for (let k = 0; k < E.ins.length; k++) if (E.ins[k] && E.clr[k] < 0) left0++;
+				// what the snow left takes at least: plowing it at a pass width, plus as much again to get
+				// round (lanes take about twice the plowing)
+				const h = ((left0 * E.cell * E.cell) / s) * 1.8;
+				return { E: E.clr.slice(), Ef: Ef.clr.slice(), raw: raw.slice(), spots: spots.slice(), hop: hopDrives.slice(), lastPlow, lastU, pool: pool.slice(), cost, h };
+			};
+			const restore = (x: Snap) => {
+				E.clr.set(x.E);
+				Ef.clr.set(x.Ef);
+				raw.length = 0;
+				raw.push(...x.raw);
+				spots.length = 0;
+				spots.push(...x.spots);
+				hopDrives.length = 0;
+				hopDrives.push(...x.hop);
+				lastPlow = x.lastPlow;
+				lastU = x.lastU;
+				pool = x.pool.slice();
+				navVer++;
+				syncPose();
+			};
+			const W = P.seed ? 1 : (P.beam ?? 4),
+				K = W > 1 ? 3 : 1;
+			let beam: Snap[] = [snap()];
+			const done: Snap[] = [];
+			const f = (x: Snap) => x.cost + x.h;
+			for (let guard = 0; guard < 2000 && beam.length; guard++) {
+				const next: Snap[] = [];
+				for (const b of beam) {
+					restore(b);
+					if (P.strip) {
+						const sts = strips();
+						let n = 0;
+						for (const st of sts) {
+							restore(b);
+							if (!runStrip(st)) continue;
+							next.push(snap());
+							n++;
+						}
+						if (!n) done.push(b);
+						continue;
+					}
+					const opts = options(K);
+					// nothing more it can get to: a finished route
+					if (!opts.length) {
+						done.push(b);
+						continue;
+					}
+					for (const o of opts) {
+						restore(b);
+						take(o);
+						next.push(snap());
+					}
+				}
+				next.sort((x, y) => f(x) - f(y));
+				// no point going on with routes already worse than a finished one
+				const cut = done.length ? Math.min(...done.map(f)) : Infinity;
+				beam = next.filter((x) => f(x) < cut).slice(0, W);
+			}
+			const best = (done.length ? done : beam).reduce((x, y) => (f(y) < f(x) ? y : x));
+			restore(best);
+		}
+
 		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);
+		if (freeMode) freeLoop();
 		for (;;) {
 		runLoop(todo, fellBack);
 		if (!todo.length || fellBack || guard <= 0) break;
@@ -4061,6 +4303,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (stuck) warnings.push(`${stuck} of the planned drives can't be reached over cleared ground without spinning on snow, so they are left out.`);
 		// back to the turning pad over cleared ground: the tree of spines doesn't know where it is
 		syncPose();
+		// (no turning pad: onto the drive in, facing in, wherever along it it can get to)
+		if (hubD < 0 && entrySpine) {
+			for (let d = entrySpine.len; d >= 0; d -= 0.25) {
+				const q = pointAt(entrySpine.pts, d);
+				const nv = navPlan(q.p, q.h, 25);
+				if (!nv) continue;
+				apply(nv.steps);
+				curNode = entrySpine;
+				curD = d;
+				break;
+			}
+		}
 		if (hubD >= 0 && len(sub(pose.p, hub)) > 0.05) {
 			const nv = navPlan(hub, h0, 25);
 			if (nv) apply(nv.steps);
@@ -4076,8 +4330,26 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	else if (corners) {
 		// the drive in and the turning pad: part of getting out to the first spin zone
 		const n0 = raw.length;
-		for (const nd of order) pass(nd, false);
-		if (!trident) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = 'green';
+		// (Trident turns: the drive in is plowed and left for the trident at its end, not backed out of)
+		const es = entrySpine as PNode | null;
+		for (const nd of order) {
+			if (noPad && nd === es) {
+				plowFresh(nd.pts, nd.label, false, false, false);
+				curNode = nd;
+				curD = nd.len;
+			} else pass(nd, false);
+		}
+		if (!trident && !freeMode) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = 'green';
+		// Trident turns: a trident at the end of the drive in, to turn there instead of backing out
+		if (noPad && entrySpine) {
+			syncPose();
+			const last = raw[raw.length - 1];
+			if (last && last.kind === 'plow') {
+				lastPlow = last.pts;
+				forkPad(last.pts, true);
+				syncPose();
+			}
+		}
 		cornersRun();
 	} else if (lanesMode) {
 		// a pass whose spin spot isn't cleared yet waits until it is
@@ -4300,6 +4572,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	if (unA > 0.5)
 		warnings.push(`About ${Math.round(unA / (FT * FT))} sq ft is not reached (red). Thin slivers along edges are normal; big patches need a looser curve limit, another entry point, or spin corridors.`);
 
+	// no turning pad (Trident turns): by the end, the first spot along the drive in with room to spin
+	// serves as one, for the way on to the next area
+	if (hubD < 0 && noPad && entrySpine) {
+		const es = entrySpine as PNode;
+		for (let d = halfFoot; d <= es.len; d += 0.1) {
+			const q = pointAt(es.pts, d).p;
+			if (spinOK(G, q, halfFoot + 0.5 * G.cell)) {
+				hub = q;
+				hubD = d;
+				break;
+			}
+		}
+	}
 	return {
 		steps: seq,
 		grid: G,

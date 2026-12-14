@@ -42,6 +42,7 @@ export function describe(o: Partial<PlanOptions>): string {
 	if (o.mode === 'trident') {
 		if (o.spine === false) bits.push('no spine');
 		if (o.padAlways) bits.push('a trident at every lane end');
+		if (o.entryPad) bits.push('turning pad at the entry');
 	}
 	if (o.mode === 'twostep' && o.zoneAccess === 'own') bits.push('its own drive out to each zone');
 	if ((o.mode === 'trident' || o.mode === 'corners') && o.zoneRadius !== undefined) bits.push(`${Math.round(o.zoneRadius / FT)} ft carving`);
@@ -126,6 +127,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 				for (const z of zrs) yield* tryOne({ mode, zoneRadius: z });
 				yield* tryOne({ mode, spine: false });
 				yield* tryOne({ mode, padAlways: true });
+				yield* tryOne({ mode, entryPad: true });
 			}
 			if (mode === 'corners') for (const z of zrs) yield* tryOne({ mode, zoneRadius: z });
 			if (mode === 'twostep') yield* tryOne({ mode, zoneAccess: inp.opts.zoneAccess === 'own' ? 'lane' : 'own' });
