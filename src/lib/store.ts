@@ -27,6 +27,8 @@ export interface Params {
 	zoneAccess: 'lane' | 'own';
 	allow90: boolean;
 	padAlways?: boolean;
+	/** turn in a trident rather than back down a path (Keith's rule, on unless unticked) */
+	turnFirst?: boolean;
 	spine?: boolean;
 	zoneRadius?: number; // ft, Fewest spin zones: tightest curve while carving zones and corridors
 }

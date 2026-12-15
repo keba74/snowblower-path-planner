@@ -1039,6 +1039,9 @@
 				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>
 			</button>
 		</div>
+		<label class="check"
+			><input type="checkbox" checked={p.turnFirst ?? true} onchange={(e) => setParam('turnFirst', (e.currentTarget as HTMLInputElement).checked)} /> Turn in a trident instead of backing down a path (backs up only where no trident fits; not the Ideal)</label
+		>
 		{#if p.mode === 'trident'}
 			<p class="hint">The prongs use the "Tightest curve while carving spin zones" slider below. A spin needs a cleared circle about 1.6 m across, so each trident reaches about three lanes wide. After the last prong it spins in the trident and drives forward into the next lane. Where backing up a short way to cleared ground is cheaper than a trident, it does that instead, unless you tick the box below.</p>
 			<label class="check"

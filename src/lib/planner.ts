@@ -55,6 +55,9 @@ export interface PlanOptions {
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
+	/** Keith's rule: at the end of a pass with snow both sides, carve a trident (spin hole) and turn,
+	 *  rather than back down the whole pass; back out only where no trident fits. Default on. */
+	turnFirst?: boolean;
 	/** Trident turns: the old turning pad at the entry instead of a trident at the end of the drive in */
 	entryPad?: boolean;
 	/** free search: which try this is (0: no randomness) */
@@ -977,6 +980,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const twoStep = P.mode === 'twostep';
 	/** Ideal reference: plain back-and-forth lanes, turning 90° anywhere as if it never got stuck */
 	const ideal = P.mode === 'ideal';
+	const turnFirst = P.turnFirst !== false && !ideal;
 	const STUB = 'Lane end behind spin zone';
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
 	const throwSet = new Set(area.throwEdges ?? []);
@@ -2323,7 +2327,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				c += spinCost(h, st.heading!);
 				h = st.heading!;
 			} else if (st.pts.length >= 2) {
-				c += polyLen(st.pts);
+				// with Keith's rule, backing up counts double: turning and going forwards wins where it can
+				c += polyLen(st.pts) * (turnFirst && st.kind === 'reverse' ? 2 : 1);
 				h = poseAfter([st], st.pts[0], h).h;
 			}
 		}
@@ -2704,6 +2709,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		curNode = nd;
 		curD = dEnd;
 		syncPose();
+		// a dead end: turn round in a trident rather than back down the pass
+		if (turnFirst && lastPlow) {
+			forkPad(lastPlow, true);
+			forkSpots.length = 0;
+			syncPose();
+		}
 	}
 	/**
 	 * At the end of a run with snow on both sides: rather than back out the whole run, plow a fork
@@ -2860,7 +2871,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					best = { plan, cost, d, sg, score: cost / k };
 				}
 		}
-		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && best.cost >= backCost)) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && !turnFirst && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
 		let at = L,
@@ -4061,7 +4072,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (pick.x.tint) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = pick.x.tint;
 			lastPlow = plowed ? slice(pick.plan.pts, 0, plowed.d1) : null;
 			// trident turns: a fork at the end of the lane, to turn round into the next one
-			if (trident && lastPlow && pick.x.stage === 1) {
+			if (lastPlow && ((trident && pick.x.stage === 1) || turnFirst)) {
 				syncPose();
 				padC = null;
 				forkPad(lastPlow);
@@ -4391,7 +4402,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const u = sub(pick.c.q[pick.c.q.length - 1], pick.c.q[0]);
 				lastU = mul(u, 1 / (len(u) || 1));
 				lastPlow = plowed ? slice(pick.r.pts, 0, plowed.d1) : null;
-				if (fork && lastPlow) {
+				if ((fork || turnFirst) && lastPlow) {
 					syncPose();
 					forkPad(lastPlow);
 					spots.push(...forkSpots.splice(0));
