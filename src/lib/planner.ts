@@ -2479,10 +2479,6 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (Math.abs(wrap(hT - h)) < 1e-3) return { steps: [], cost: 0 };
 		} else if (Math.abs(wrap(angOf(sub(T, p)) - h)) < 0.02 && Math.abs(wrap(hT - h)) < 0.02 && clearRun(p, T))
 			return { steps: [{ kind: 'transit', pts: [p, T], label: 'Drive on over cleared ground' }], cost: len(sub(T, p)) };
-		const esc = escape();
-		if (!esc) return null;
-		out.push(...esc.out);
-		const X = esc.X;
 		// where to line up: the target itself, or a spin spot behind it with cleared ground up to it
 		let Y: Pt | null = null;
 		if (spinIn(T)) Y = T;
@@ -2496,25 +2492,67 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			}
 		if (!Y) return null;
-		let wp = route(X, Y);
-		// the nearest room to spin may lead nowhere (a pocket of a corridor): back out all the way
-		// along the pass just plowed instead, to where it started from
-		if (!wp && lastPlow && len(sub(lastPlow[lastPlow.length - 1], p)) < 0.05 && len(sub(lastPlow[0], X)) > 0.05 && spinIn(lastPlow[0])) {
-			wp = route(lastPlow[0], Y);
-			if (wp) {
-				out.length = 0;
-				out.push({ kind: 'reverse', pts: lastPlow.slice().reverse(), label: 'Back up along the pass just plowed' });
+		const Yt = Y;
+		const finish = (out: Step[], wp: Pt[]) => {
+			for (let i = 1; i < wp.length; i++) {
+				if (len(sub(wp[i], wp[i - 1])) < 0.02) continue;
+				out.push(mkPivot(wp[i - 1], angOf(sub(wp[i], wp[i - 1]))));
+				out.push({ kind: 'transit', pts: [wp[i - 1], wp[i]], label: 'Drive over cleared ground' });
+			}
+			out.push(mkPivot(Yt, hT));
+			if (Yt !== T) out.push({ kind: 'transit', pts: [Yt, T], label: 'Drive over cleared ground' });
+			return { steps: out, cost: costOf(out, h) };
+		};
+		let best: { steps: Step[]; cost: number } | null = null;
+		const own = !!lastPlow && lastPlow.length >= 2 && len(sub(lastPlow[lastPlow.length - 1], p)) < 0.05;
+		const esc = escape();
+		if (esc) {
+			const out: Step[] = [...esc.out];
+			let wp = route(esc.X, Yt);
+			// the nearest room to spin may lead nowhere (a pocket of a corridor): back out all the way
+			// along the pass just plowed instead, to where it started from
+			if (!wp && own && len(sub(lastPlow![0], esc.X)) > 0.05 && spinIn(lastPlow![0])) {
+				wp = route(lastPlow![0], Yt);
+				if (wp) {
+					out.length = 0;
+					out.push({ kind: 'reverse', pts: lastPlow!.slice().reverse(), label: 'Back up along the pass just plowed' });
+				}
+			}
+			if (wp) best = finish(out, wp);
+		}
+		// Keith's rule: rather than back down its own pass, spin where there is room near its end (a
+		// trident, or ground cleared beside it) and drive the pass forwards back to where it started
+		if (turnFirst && own) {
+			const lp = lastPlow!,
+				Lp = polyLen(lp);
+			let d0 = -1,
+				dS = -1;
+			for (let d = 0; d <= Math.min(4, Lp); d += 0.1)
+				if (spinIn(pointAt(lp, d).p)) {
+					d0 = d;
+					break;
+				}
+			for (let d = Lp; d >= Math.max(0, Lp - PAD_BACK); d -= 0.1)
+				if (spinIn(pointAt(lp, d).p)) {
+					dS = d;
+					break;
+				}
+			if (d0 >= 0 && dS > d0 + 0.3) {
+				const O = pointAt(lp, d0).p,
+					S = pointAt(lp, dS).p;
+				const wp = route(O, Yt);
+				if (wp) {
+					const out: Step[] = [];
+					if (Lp - dS > 0.05) out.push({ kind: 'reverse', pts: slice(lp, dS, Lp).reverse(), label: 'Back up a little along the pass just plowed' });
+					const back = slice(lp, d0, dS).reverse();
+					out.push(mkPivot(S, angOf(sub(back[1], back[0])), 'Turn round where there is room'));
+					out.push({ kind: 'transit', pts: back, label: 'Drive back along its own pass, forwards' });
+					const c = finish(out, wp);
+					if (!best || c.cost < best.cost) best = c;
+				}
 			}
 		}
-		if (!wp) return null;
-		for (let i = 1; i < wp.length; i++) {
-			if (len(sub(wp[i], wp[i - 1])) < 0.02) continue;
-			out.push(mkPivot(wp[i - 1], angOf(sub(wp[i], wp[i - 1]))));
-			out.push({ kind: 'transit', pts: [wp[i - 1], wp[i]], label: 'Drive over cleared ground' });
-		}
-		out.push(mkPivot(Y, hT));
-		if (Y !== T) out.push({ kind: 'transit', pts: [Y, T], label: 'Drive over cleared ground' });
-		return { steps: out, cost: costOf(out, h) };
+		return best;
 	}
 	/** The tree route (back out along parents, out along the target's), tried without driving it. */
 	function treeRoute(T: PNode | null, d: number) {
@@ -2654,7 +2692,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// the tree route is only good if every spin on it is on cleared ground by now
 		if (tr.steps.some((x) => x.kind === 'pivot' && !spinIn(x.at!))) tr.cost += 1e6;
 		const nv = navPlan(pa.p, hStart);
-		const fwd = nv && nv.cost < tr.cost ? { ...nv, tree: false } : { ...tr, tree: true };
+		const fwd = nv && (nv.cost < tr.cost || (turnFirst && nv.cost <= tr.cost)) ? { ...nv, tree: false } : { ...tr, tree: true };
 		const fwdCost = fwd.cost + nd.len + exitCost(nd.pts);
 		// backward, for straight lanes: start on cleared ground near the far end and plow back to the parent
 		let bwd: { steps: Step[]; cost: number; Q: Pt; dQ: number } | null = null;
@@ -2902,6 +2940,38 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			at = L - x.b;
 			syncPose();
 		}
+		// Keith's rule: there must be room to spin on its own track, close to the end, or it would still
+		// back down the whole pass. Where the trident left none, more curves off the track (a fan) until
+		// there is.
+		const roomOnTrack = () => {
+			for (let d = 0; d <= Math.min(PAD_BACK, L); d += 0.1) if (spinIn(pointAt(track, L - d).p)) return true;
+			return false;
+		};
+		if (turnFirst && !roomOnTrack())
+			for (const b of [0.6, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.4]) {
+				if (roomOnTrack() || b > L - 0.3) break;
+				for (const sg of [best.sg, -best.sg]) {
+					if (roomOnTrack()) break;
+					const J = pointAt(track, L - b);
+					for (const rr of [Rf, Rf * 1.6]) {
+						const full = arc(J.p, J.h, sg * 1.4, rr);
+						let cut = 1;
+						while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M) cut++;
+						const ap = full.slice(0, cut);
+						if (ap.length < 2 || polyLen(ap) < 0.4 || !freshRange(ap)) continue;
+						if (at > L - b + 0.02) move('reverse', slice(track, L - b, at).reverse(), 'Back up along its own track to the next prong');
+						else if (at < L - b - 0.02) move('transit', slice(track, at, L - b), 'Drive on over cleared ground');
+						syncPose();
+						raw.push({ kind: 'plow', pts: ap, label: 'Trident prong' });
+						stampE(ap);
+						move('reverse', ap.slice().reverse(), 'Back up along the prong just plowed');
+						lastAp = ap;
+						at = L - b;
+						syncPose();
+						break;
+					}
+				}
+			}
 		// the last prong: no backing all the way out of it. The trident is clear now, so it backs up only
 		// as far as it needs to spin there and then goes on forwards into the next lane.
 		const lr = raw[raw.length - 1];
