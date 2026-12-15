@@ -8,7 +8,8 @@ const effort = (s: { plowD: number; revD: number; trD: number; turns: number }) 
 
 process.on('message', (job: Job) => {
 	const p = randomShape(rng(job.shapeSeed), job.idx);
-	const base = { radius: 10 * FT, margin: 4 * IN };
+	// the machine's gentlest allowed curve varies by owner: 10, 30 or 60 ft, by shape
+	const base = { radius: [10, 30, 60][job.shapeSeed % 3] * FT, zoneRadius: 10 * FT, margin: 4 * IN };
 	let best: { rec: FreeRecord | null; effort: number; coverage: number; bad: number } | null = null;
 	for (let seed = 0; seed < job.tries; seed++) {
 		let rec: FreeRecord | null = null;

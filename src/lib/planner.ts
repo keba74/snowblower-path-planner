@@ -73,6 +73,11 @@ export interface PlanOptions {
 	model?: FreeModel;
 	/** free search: told, for the finished route, what was on offer at each step and what it took */
 	record?: (r: FreeRecord) => void;
+	/** free mode, for teaching: the plowing passes of another route, in order; at each step the planner
+	 *  takes the move closest to the next of them that still has snow (rules still checked) */
+	guide?: Pt[][];
+	/** free mode: try a trident turn at the end of each pass as well as backing out */
+	tridents?: boolean;
 }
 
 /** Free search's learned model: weights on the features of a next pass (lower score is taken first)
@@ -87,7 +92,7 @@ export interface FreeRecord {
 }
 /** what the hand-made rule weighs: its own cost per metre of snow (log), and a little bonus for
  *  going on beside the last pass; the rest start at nothing for the learning to set */
-export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 export const FREE_V0 = [1.8, 0, 0, 0, 0];
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -4123,6 +4128,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						}
 			}
 			let lastU: Pt | null = null;
+			let gi = 0;
 			type C = { q: Pt[]; fresh: number; key: number };
 			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number; f: number[] };
 			const Wt = P.model?.w ?? FREE_W0,
@@ -4167,6 +4173,37 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					if (!any) pool.splice(i, 1);
 				}
 				cs.sort((x, y) => x.key - y.key);
+				// following another route: the candidate passes lying along its next pass with snow come first
+				let gm: ((q: Pt[]) => number) | null = null;
+				if (P.guide) {
+					while (gi < P.guide.length) {
+						const g = P.guide[gi];
+						if (polyLen(g) > 0.4 && freshShare(E, g, hw).share > 0.25) break;
+						gi++;
+					}
+					const g = P.guide[gi];
+					if (g) {
+						const a = g[0],
+							b = g[g.length - 1],
+							u = sub(b, a),
+							L = len(u) || 1;
+						const un: Pt = [u[0] / L, u[1] / L],
+							nn: Pt = [-un[1], un[0]];
+						gm = (q) => {
+							const v = sub(q[q.length - 1], q[0]),
+								cs1 = dot2(v, un) / (len(v) || 1);
+							if (Math.abs(cs1) < 0.9) return 0;
+							const m = sub(mul(add(q[0], q[q.length - 1]), 0.5), a);
+							if (Math.abs(dot2(m, nn)) > 0.6 * s) return 0;
+							const t0 = dot2(sub(q[0], a), un),
+								t1 = dot2(sub(q[q.length - 1], a), un);
+							const ov = Math.min(L, Math.max(t0, t1)) - Math.max(0, Math.min(t0, t1));
+							return ov <= 0.2 ? 0 : (cs1 > 0 ? 2 : 1) + ov / L;
+						};
+						const gs = new Map(cs.map((c) => [c, gm!(c.q)]));
+						cs.sort((x, y) => gs.get(y)! - gs.get(x)! || x.key - y.key);
+					}
+				}
 				const out: Pick[] = [];
 				// the few that look cheapest; further down the list only while none of those can be reached
 				for (const [ci, c] of cs.entries()) {
@@ -4222,6 +4259,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					out.push({ c, r, eff: sc + Math.log1p(noise * rnd()), f });
 				}
 				out.sort((x, y) => x.eff - y.eff);
+				if (gm) {
+					const gs = new Map(out.map((o) => [o, gm!(o.c.q)]));
+					const top = out.reduce((bi, o, i) => (gs.get(o)! > gs.get(out[bi])! ? i : bi), 0);
+					if (gs.get(out[top])! > 0) out.unshift(...out.splice(top, 1));
+				}
 				offered = out.map((o) => o.f);
 				return out.slice(0, k);
 			};
@@ -4264,7 +4306,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 				return any;
 			};
-			const take = (pick: Pick) => {
+			const take = (pick: Pick, fork = forks) => {
 				apply(pick.r.steps);
 				for (const st of pick.r.steps) if (st.kind === 'pivot') spots.push(st.at!);
 				for (let d = 0, L = polyLen(pick.r.pts); d <= L; d += 0.3) spots.push(pointAt(pick.r.pts, d).p);
@@ -4273,7 +4315,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const u = sub(pick.c.q[pick.c.q.length - 1], pick.c.q[0]);
 				lastU = mul(u, 1 / (len(u) || 1));
 				lastPlow = plowed ? slice(pick.r.pts, 0, plowed.d1) : null;
-				if (forks && lastPlow) {
+				if (fork && lastPlow) {
 					syncPose();
 					forkPad(lastPlow);
 					spots.push(...forkSpots.splice(0));
@@ -4322,7 +4364,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				navVer++;
 				syncPose();
 			};
-			const W = P.beam ?? (P.seed ? 1 : 4),
+			const W = P.guide ? 1 : (P.beam ?? (P.seed ? 1 : 4)),
 				K = W > 1 ? 3 : 1;
 			let beam: Snap[] = [snap()];
 			const done: Snap[] = [];
@@ -4375,12 +4417,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						finish(b);
 						continue;
 					}
-					const cand = offered;
-					for (const o of opts) {
-						restore(b);
-						take(o);
-						next.push(snap(P.record ? [...b.hist, { cand, pick: cand.indexOf(o.f), state: b.g, costAt: b.cost }] : b.hist));
-					}
+					// each move two ways where it ends with snow both sides: backing out, or a trident turn
+					// (the last input says which)
+					const cand = P.tridents ? [...offered.map((x) => [...x, 0]), ...offered.map((x) => [...x, 1])] : offered;
+					for (const o of opts)
+						for (const fk of P.tridents ? [0, 1] : [forks ? 1 : 0]) {
+							restore(b);
+							const n0 = raw.length;
+							take(o, !!fk);
+							if (fk && P.tridents && !raw.slice(n0).some((st) => st.label === 'Trident prong')) continue;
+							const i = offered.indexOf(o.f) + (P.tridents ? fk * offered.length : 0);
+							next.push(snap(P.record ? [...b.hist, { cand, pick: i, state: b.g, costAt: b.cost }] : b.hist));
+						}
 				}
 				next.sort((x, y) => f(x) - f(y));
 				// no point going on with routes already worse than a finished one
