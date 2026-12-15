@@ -2541,7 +2541,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		// Keith's rule: rather than back down its own pass, spin where there is room near its end (a
 		// trident, or ground cleared beside it) and drive the pass forwards back to where it started
-		if (turnFirst && own) {
+		if (turnFirst && own && !trident) {
 			const lp = lastPlow!,
 				Lp = polyLen(lp);
 			let d0 = -1,
@@ -2966,7 +2966,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			for (let d = 0; d <= Math.min(PAD_BACK, L); d += 0.1) if (spinIn(pointAt(track, L - d).p)) return true;
 			return false;
 		};
-		if (turnFirst && !roomOnTrack())
+		if (turnFirst && !trident && !roomOnTrack())
 			for (const b of [0.6, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.4]) {
 				if (roomOnTrack() || b > L - 0.3) break;
 				for (const sg of [best.sg, -best.sg]) {
@@ -4161,7 +4161,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (pick.x.tint) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].tint = pick.x.tint;
 			lastPlow = plowed ? slice(pick.plan.pts, 0, plowed.d1) : null;
 			// trident turns: a fork at the end of the lane, to turn round into the next one
-			if (lastPlow && ((trident && pick.x.stage === 1) || turnFirst)) {
+			if (lastPlow && (trident ? pick.x.stage === 1 : turnFirst)) {
 				syncPose();
 				padC = null;
 				forkPad(lastPlow);
