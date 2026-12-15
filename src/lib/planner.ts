@@ -587,7 +587,10 @@ export function spinWay(g: Grid, c: Pt, f: number, t: number, ahead: number, beh
 }
 
 /** True when every snow cell under the machine's spin circle is already cleared. */
-export function spinOK(g: Grid, p: Pt, r: number, before = Infinity): boolean {
+/** Keith: a small leftover piece of snow doesn't stop a spin or a back-up (m², about a 22 cm square) */
+export const SLIVER = 0.05;
+export function spinOK(g: Grid, p: Pt, r: number, before = Infinity, tol = 0): boolean {
+	let snow = 0;
 	const i0 = Math.floor((p[0] - r - g.x0) / g.cell),
 		i1 = Math.floor((p[0] + r - g.x0) / g.cell);
 	const j0 = Math.floor((p[1] - r - g.y0) / g.cell),
@@ -600,7 +603,10 @@ export function spinOK(g: Grid, p: Pt, r: number, before = Infinity): boolean {
 			if (cx * cx + cy * cy > r * r) continue;
 			const k = j * g.nx + i;
 			if (!g.ins[k]) continue;
-			if (before === Infinity ? !isClear(g, k) : !(g.clr[k] >= 0 && g.clr[k] < before)) return false;
+			if (before === Infinity ? !isClear(g, k) : !(g.clr[k] >= 0 && g.clr[k] < before)) {
+				snow += g.cell * g.cell;
+				if (snow > tol) return false;
+			}
 		}
 	return true;
 }
@@ -2045,6 +2051,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			j0 = Math.floor((p[1] - rIn - F.y0) / F.cell),
 			j1 = Math.floor((p[1] + rIn - F.y0) / F.cell);
 		if (i0 < 0 || j0 < 0 || i1 >= F.nx || j1 >= F.ny) return false;
+		let snow = 0;
 		for (let j = j0; j <= j1; j++)
 			for (let i = i0; i <= i1; i++) {
 				const cx = F.x0 + (i + 0.5) * F.cell - p[0],
@@ -2053,7 +2060,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (r2 > rIn * rIn) continue;
 				const k = j * F.nx + i;
 				if (!F.ins[k]) return false; // the circle must stay inside the area
-				if (r2 <= rClr * rClr && !isClear(F, k)) return false;
+				if (r2 <= rClr * rClr && !isClear(F, k) && (snow += F.cell * F.cell) > (trident ? 0 : SLIVER)) return false;
 			}
 		return true;
 	}
@@ -2063,11 +2070,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			n = Math.max(1, Math.ceil(L / (E.cell * 0.7)));
 		const t = L > 1e-9 ? mul(sub(b, a), 1 / L) : ([1, 0] as Pt),
 			nn = left(t);
+		// a small leftover piece of snow on the way is all right (Keith); the area's edge never is
+		let snow = 0;
+		const per = (L / n) * (2 * hw) / 3;
 		for (let i = 0; i <= n; i++) {
 			const c = add(a, mul(sub(b, a), i / n));
 			for (const o of [-0.8 * hw, 0, 0.8 * hw]) {
 				const k = cellAt(E, add(c, mul(nn, o)));
-				if (k < 0 || !E.ins[k] || !isClear(E, k)) return false;
+				if (k < 0 || !E.ins[k]) return false;
+				if (!isClear(E, k) && (snow += per) > SLIVER) return false;
 			}
 		}
 		return true;
@@ -4951,7 +4962,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, hw, idx);
 		if (way) st.way = way;
 		// safe when the whole circle is cleared, or the body's sweep that way is
-		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx) || !!way;
+		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx, SLIVER) || !!way;
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
