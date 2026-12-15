@@ -4129,7 +4129,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// the loop on (starting right here, the other way round from the last one) gets a little
 		// head start, so a lane the same way round only wins when the loop really can't go on
 		let lastDir: Pt | null = null,
-			lastLi = -1;
+			lastLi = -1,
+			/** which way across the lanes the loop is going (+1, -1, 0 not yet) */
+			sweep = 0;
 		const loopOn = (pts: Pt[]) => {
 			if (!lastDir || len(sub(pts[0], pose.p)) > 2.5) return 0;
 			const d = sub(pts[pts.length - 1], pts[0]),
@@ -4190,8 +4192,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						// just made a pad: the lane on its far side first (one lane skipped), starting from the pad,
 						// so the skipped lane later runs into this pad from the other end
 						const pc = padC;
-						const skip = pc ? nextOnes.filter((c) => dv(c) > 1.5 * s && len(sub(c.pts[0], pc)) < 2.5 && !!reach(c.pts, R)) : [];
-						const tryFirst = skip.length ? skip : nextOnes.filter((c) => !!reach(c.pts, R));
+						// Keith's loop: the very next lane over, the same way across as the loop is going, starting
+						// right here (the other way round from the last one), taken from its end
+						const sv = (c: (typeof all)[number]) => Math.sign(tridentV[c.x.li!] - tridentV[lastLi]);
+						const imm = turnFirst
+							? nextOnes.filter((c) => dv(c) > 0.5 * s && dv(c) < 1.5 * s && (!sweep || sv(c) === sweep) && len(sub(c.pts[0], pose.p)) < 4 && !!reach(c.pts, R, true))
+							: [];
+						const skip = !imm.length && pc ? nextOnes.filter((c) => dv(c) > 1.5 * s && len(sub(c.pts[0], pc)) < 2.5 && !!reach(c.pts, R)) : [];
+						const tryFirst = imm.length ? imm : skip.length ? skip : nextOnes.filter((c) => !!reach(c.pts, R));
 						if (tryFirst.length) all = tryFirst;
 					}
 				}
@@ -4221,8 +4229,24 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			todo.splice(todo.indexOf(pick.x), 1);
 			// the stretch left behind comes back later, but only when this one does plow something
 			const fresh = !!freshRange(pick.plan.pts);
-			if (pick.plan.rest && fresh) todo.push({ ...pick.x, pts: pick.plan.rest });
+			// Keith's loop: a short stretch behind where it joins the lane (out to the edge) is plowed right
+			// away, out and back along its own track, rather than left for a long drive back later
+			const rest = pick.plan.rest,
+				restNow = !!rest && fresh && turnFirst && polyLen(rest) <= 6 && len(sub(rest[0], pick.plan.pts[0])) < 0.05 && spinIn(rest[0]);
+			if (rest && fresh && !restNow) todo.push({ ...pick.x, pts: rest });
 			apply(pick.plan.steps);
+			if (restNow && freshRange(rest!)) {
+				const X = rest![0],
+					hL = angOf(sub(pick.plan.pts[1], pick.plan.pts[0]));
+				pivot(X, angOf(sub(rest![1], X)), 'Spin on cleared ground');
+				const pl = plowFresh(rest!, `${pick.x.label}, out to the edge`, false, false, false);
+				if (pl) move('reverse', slice(rest!, pl.d1, 0), 'Back up along the stretch just plowed');
+				hopDrives.push(rest!);
+				for (let d = 0, L = polyLen(rest!); d <= L; d += 0.3) spots.push(pointAt(rest!, d).p);
+				syncPose();
+				pivot(X, hL, 'Spin on cleared ground');
+				syncPose();
+			}
 			for (const st of pick.plan.steps) if (st.kind === 'pivot') spots.push(st.at!);
 			// anywhere along what it plows may become room to spin once the neighbours are done
 			for (let d = 0, L = polyLen(pick.plan.pts); d <= L; d += 0.3) spots.push(pointAt(pick.plan.pts, d).p);
@@ -4239,7 +4263,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				spots.push(...forkSpots.splice(0));
 				syncPose();
 			}
-			if (pick.x.li !== undefined) lastLi = pick.x.li;
+			if (pick.x.li !== undefined) {
+				if (lastLi >= 0 && cp.laneRun[pick.x.li] === cp.laneRun[lastLi]) {
+					const dvv = tridentV[pick.x.li] - tridentV[lastLi];
+					if (Math.abs(dvv) > 0.5 * s && Math.abs(dvv) < 2.5 * s) sweep = Math.sign(dvv);
+				} else sweep = 0;
+				lastLi = pick.x.li;
+			}
 			if (pick.x.stage === 1 && polyLen(pick.plan.pts) > 2) {
 				const q = pick.plan.pts,
 					d = sub(q[q.length - 1], q[0]);
