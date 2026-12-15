@@ -2768,10 +2768,34 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		syncPose();
 		// a dead end: turn round in a trident rather than back down the pass
 		if (turnFirst && lastPlow) {
+			padC = null;
+			const n0 = raw.length;
 			forkPad(lastPlow, true);
 			forkSpots.length = 0;
 			syncPose();
+			// having turned, plow the snow beside it on the way back (Keith: not back over cleared ground)
+			if (padC && raw.length > n0 && nd.kind === 'lane' && nd.pts.length === 2) backBeside(nd, padC);
 		}
+	}
+	/** From the room a trident made beside lane nd, plow the line beside it back toward nd's start. */
+	function backBeside(nd: PNode, C: Pt) {
+		if (!spinIn(C)) return;
+		const u = mul(sub(nd.pts[0], nd.pts[1]), 1 / nd.len),
+			tEnd = dot2(sub(nd.pts[0], C), u),
+			t = Math.min(rayHit(C, u, A).t - M, tEnd + 0.3);
+		if (t < 1) return;
+		const line: Pt[] = [C, add(C, mul(u, t))];
+		const fr = freshRange(line);
+		if (!fr || fr[1] - fr[0] < 0.8) return;
+		const nv = navPlan(C, angOf(u));
+		if (!nv) return;
+		apply(nv.steps);
+		const pl = plowFresh(line, `Lane beside ${nd.label.toLowerCase()}, plowed back from the trident`, false, false, false);
+		if (!pl) return;
+		lastPlow = slice(line, 0, pl.d1);
+		curNode = nd.parent;
+		curD = nd.attachD;
+		syncPose();
 	}
 	/**
 	 * At the end of a run with snow on both sides: rather than back out the whole run, plow a fork
@@ -4790,7 +4814,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					let way: PNode | null = null,
 						wayD = Infinity;
 					for (const nd of ok) {
-						if (nd === pick || nd.kind !== 'lane' || nd.pts.length !== 2 || near(nd) > 1.5 || !freshRange(nd.pts)) continue;
+						if (nd === pick || nd.kind !== 'lane' || nd.pts.length !== 2 || near(nd) > (turnFirst ? 3 : 1.5) || !freshRange(nd.pts)) continue;
 						const [a, b] = ends(nd),
 							far = len(sub(a, pose.p)) > len(sub(b, pose.p)) ? a : b,
 							dF = len(sub(far, T));
@@ -4803,7 +4827,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							along = (u[0] * toT[0] + u[1] * toT[1]) / Math.max(1e-9, dT);
 						// heading toward it, or at least ending no farther from it than here: plowing a lane
 						// forward from a spot it can turn on beats backing out over cleared ground
-						if (spinEnd && along > 0.85 && dF < dT - 2 && dF < wayD) {
+						// Keith's rule: any lane right here that ends no farther from where it's going is plowed on
+						// the way, rather than driving there over cleared ground
+						if (spinEnd && (turnFirst ? along > 0.3 && dF < dT - 0.5 : along > 0.85 && dF < dT - 2) && dF < wayD) {
 							way = nd;
 							wayD = dF;
 						}
