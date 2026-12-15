@@ -1924,6 +1924,25 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const onPad = hubD >= 0 && len(sub(at, hub)) < 0.05;
 		raw.push({ kind: 'pivot', pts: [], at, heading, label: onPad ? 'Spin on the turning pad' : label, hub: onPad });
 	};
+	/** Back along node nd from distance `from` to `to`. Keith's rule: where it can spin near `from` and
+	 *  again at `to`, it turns round and drives there forwards instead of backing all the way. */
+	function backAlong(nd: PNode, from: number, to: number) {
+		const label = `Back up along ${nd.label.toLowerCase()}`;
+		if (turnFirst && from - to > 2.5) {
+			const At = pointAt(nd.pts, to);
+			if (spinIn(At.p))
+				for (let d = from; d >= Math.max(to + 1.5, from - PAD_BACK); d -= 0.1)
+					if (spinIn(pointAt(nd.pts, d).p)) {
+						if (from - d > 0.05) move('reverse', slice(nd.pts, from, d), label);
+						const back = slice(nd.pts, d, to);
+						pivot(back[0], angOf(sub(back[1], back[0])), 'Turn round where there is room');
+						move('transit', back, `Drive back along ${nd.label.toLowerCase()}, forwards`);
+						pivot(At.p, At.h, 'Spin on cleared ground');
+						return;
+					}
+		}
+		move('reverse', slice(nd.pts, from, to), label);
+	}
 	/** Drive from where the machine is to distance d on node T (T null: the entry point). */
 	function goTo(T: PNode | null, d: number) {
 		const a = chain(curNode),
@@ -1934,7 +1953,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		for (let i = a.length - 1; i >= c; i--) {
 			const nd = a[i],
 				from = i === a.length - 1 ? curD : a[i + 1].attachD;
-			move('reverse', slice(nd.pts, from, 0), `Back up along ${nd.label.toLowerCase()}`);
+			backAlong(nd, from, 0);
 			if (i > 0 && nd.entry === 'spin') pivot(nd.pts[0], pointAt(a[i - 1].pts, nd.attachD).h, 'Spin on the cleared corridor');
 		}
 		// along the shared node to where the target's branch leaves it
@@ -1943,7 +1962,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				from = c === a.length ? curD : a[c].attachD,
 				to = c === b.length ? d : b[c].attachD;
 			if (to > from + 0.01) move('transit', slice(nd.pts, from, to), `Drive along cleared ${nd.label.toLowerCase()}`);
-			else if (to < from - 0.01) move('reverse', slice(nd.pts, from, to), `Back up along ${nd.label.toLowerCase()}`);
+			else if (to < from - 0.01) backAlong(nd, from, to);
 		}
 		// out along the target's branches
 		for (let i = c; i < b.length; i++) {
@@ -1967,7 +1986,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			curD = nd.len;
 			return;
 		}
-		move('reverse', nd.pts.slice().reverse(), `Back up along ${nd.label.toLowerCase()}`);
+		backAlong(nd, nd.len, 0);
 		if (pa && nd.entry === 'spin') pivot(pa.p, pa.h, 'Spin on the cleared corridor');
 	}
 
