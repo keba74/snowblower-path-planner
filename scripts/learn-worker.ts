@@ -3,7 +3,7 @@
 import { plan, FT, IN, type FreeModel, type FreeRecord } from '../src/lib/planner';
 import { randomShape, rng } from '../src/lib/learn';
 
-type Job = { id: number; shapeSeed: number; idx: number; model: FreeModel; beam: number; tries: number; lanes: boolean };
+type Job = { id: number; shapeSeed: number; idx: number; model: FreeModel; beam: number; tries: number; lanes: boolean; zones?: boolean };
 const effort = (s: { plowD: number; revD: number; trD: number; turns: number }) => s.plowD + s.revD + s.trD + s.turns * 3 * FT;
 
 process.on('message', (job: Job) => {
@@ -14,7 +14,7 @@ process.on('message', (job: Job) => {
 	for (let seed = 0; seed < job.tries; seed++) {
 		let rec: FreeRecord | null = null;
 		try {
-			const r = plan(p.area, p.entry, { ...base, mode: 'free', seed, beam: job.beam, model: job.model, record: (x) => (rec = x) }, p.dock);
+			const r = plan(p.area, p.entry, { ...base, mode: 'free', seed, beam: job.beam, model: job.model, zones: job.zones, maxZones: 3, record: (x) => (rec = x) }, p.dock);
 			if ('error' in r) continue;
 			const e = { rec, effort: effort(r.stats), coverage: r.stats.coverage, bad: r.stats.badSpin };
 			if (!best || e.coverage > best.coverage + 0.01 || (e.coverage > best.coverage - 0.01 && e.effort < best.effort)) best = e;

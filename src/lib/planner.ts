@@ -78,6 +78,11 @@ export interface PlanOptions {
 	guide?: Pt[][];
 	/** free mode: try a trident turn at the end of each pass as well as backing out */
 	tridents?: boolean;
+	/** free mode in two stages: first carve the spin zones it chooses (each a drive out and a fan
+	 *  of curves, plowed forward), then plow the passes, spinning only on cleared ground */
+	zones?: boolean;
+	/** two-stage free mode: the most spin zones it tries before the passes (default 4) */
+	maxZones?: number;
 }
 
 /** Free search's learned model: weights on the features of a next pass (lower score is taken first)
@@ -92,7 +97,14 @@ export interface FreeRecord {
 }
 /** what the hand-made rule weighs: its own cost per metre of snow (log), and a little bonus for
  *  going on beside the last pass; the rest start at nothing for the learning to set */
-export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...FREE_Z0()];
+/** the spin zone choice (two-stage free mode), after the pass inputs: how far it is to get there,
+ *  how many pass ends it serves, how far from a throw line, how far from the nearest zone made,
+ *  near a corner; then for "no more zones": a flag, and that flag times the zones made so far */
+function FREE_Z0() {
+	return [0.3, -2, -0.3, -0.4, -0.5, 1.5, -2.5];
+}
+export const FREE_NW = 13;
 export const FREE_V0 = [1.8, 0, 0, 0, 0];
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -3803,7 +3815,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const nv = navPlan(c.X, h);
 				if (!nv) continue;
 				// along the lanes is best: the drive out plows a lane on the way
-				const cost = nv.cost + t + 3 * Math.abs(u[0] * laneU[1] - u[1] * laneU[0]);
+				const cost = nv.cost + t + (freeMode ? 0 : 3 * Math.abs(u[0] * laneU[1] - u[1] * laneU[0]));
 				if (!best || cost < best.cost) best = { steps: nv.steps, pts: [c.X, add(c.X, mul(u, t))], cost };
 			}
 			if (!best) return null;
@@ -4129,6 +4141,70 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			let lastU: Pt | null = null;
 			let gi = 0;
+			// ----- stage 1: where it could make spin zones: a spin circle's width in from the edge, every
+			// 2.5 m along each edge, and at each corner -----
+			const zr = halfFoot + M + 0.15;
+			const zoneSpots: Pt[] = [];
+			if (P.zones) {
+				const no = A.outer.length;
+				for (let k = 0; k < no; k++) {
+					const a = A.outer[k],
+						b = A.outer[(k + 1) % no],
+						u = sub(b, a),
+						L = len(u);
+					if (L < 0.5) continue;
+					const nIn = left(mul(u, 1 / L)); // the area is counter-clockwise: inward is to the left
+					for (let d = Math.min(zr, L / 2); d <= L - Math.min(zr, L / 2) + 1e-6; d += 2.5) zoneSpots.push(add(add(a, mul(u, d / L)), mul(nIn, zr)));
+					// the corner at b, along its bisector
+					const c = A.outer[(k + 2) % no],
+						u2 = sub(c, b),
+						L2 = len(u2) || 1,
+						bis = add(nIn, left(mul(u2, 1 / L2))),
+						lb = len(bis);
+					if (lb > 0.2) zoneSpots.push(add(b, mul(bis, (zr * 2) / lb)));
+				}
+				for (let i = zoneSpots.length - 1; i >= 0; i--) if (!inside(zoneSpots[i], A) || edgeDist(zoneSpots[i]) < zr - 0.1) zoneSpots.splice(i, 1);
+			}
+			// real corners: where the edge turns by more than 30°
+			const corners = A.outer.filter((v, k, o) => {
+				const a = sub(v, o[(k + o.length - 1) % o.length]),
+					b = sub(o[(k + 1) % o.length], v);
+				return Math.abs(wrap(angOf(b) - angOf(a))) > Math.PI / 6;
+			});
+			const isCorner = (Z: Pt) => corners.some((v) => len(sub(v, Z)) < 2.2 * zr + 0.3);
+			/** the spin zones on offer: their inputs, best first (and "no more zones") */
+			const zoneOptions = (made: Pt[], k: number) => {
+				syncPose();
+				const nZ = FREE_NW;
+				const opts: { Z: Pt | null; f: number[]; eff: number }[] = [];
+				for (const Z of zoneSpots) {
+					if (spinIn(Z) || made.some((m) => len(sub(m, Z)) < 2 * zr)) continue;
+					let ends = 0;
+					for (const q of pool) if (len(sub(q[0], Z)) < 1.8 || len(sub(q[q.length - 1], Z)) < 1.8) ends++;
+					const near = made.length ? Math.min(...made.map((m) => len(sub(m, Z)))) : 30;
+					const zf = [Math.log1p(len(sub(Z, pose.p))), Math.log1p(ends) / 3, Math.min(3, Number.isFinite(Dat(Z)) ? Dat(Z) / 10 : 3), Math.min(3, near / 10), isCorner(Z) ? 1 : 0, 0, 0];
+					const f = [...new Array(nZ).fill(0), ...zf];
+					let sc = 0;
+					for (let i = 0; i < zf.length; i++) sc += (Wt[nZ + i] ?? FREE_W0[nZ + i]) * zf[i];
+					opts.push({ Z, f, eff: sc + Math.log1p(noise * rnd()) });
+				}
+				const stopF = [...new Array(nZ).fill(0), 0, 0, 0, 0, 0, 1, made.length / 5];
+				opts.push({ Z: null, f: stopF, eff: (Wt[nZ + 5] ?? FREE_W0[nZ + 5]) + ((Wt[nZ + 6] ?? FREE_W0[nZ + 6]) * made.length) / 5 });
+				opts.sort((x, y) => x.eff - y.eff);
+				offered = opts.map((o) => o.f);
+				// "no more zones" is always among the choices
+				const top = opts.slice(0, k);
+				if (!top.some((o) => !o.Z)) top[top.length - 1] = opts.find((o) => !o.Z)!;
+				return top;
+			};
+			/** carve a spin zone at Z: a drive out to it, then a fan of curves round it; false if it can't */
+			const carveZone = (Z: Pt): boolean => {
+				const tr = approach(Z);
+				if (!tr) return false;
+				const ok = fan(Z, tr);
+				if (ok) spots.push(Z);
+				return ok;
+			};
 			type C = { q: Pt[]; fresh: number; key: number };
 			type Pick = { c: C; r: NonNullable<ReturnType<typeof reach>>; eff: number; f: number[] };
 			const Wt = P.model?.w ?? FREE_W0,
@@ -4366,9 +4442,43 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			};
 			const W = P.guide ? 1 : (P.beam ?? (P.seed ? 1 : 4)),
 				K = W > 1 ? 3 : 1;
-			let beam: Snap[] = [snap()];
-			const done: Snap[] = [];
 			const f = (x: Snap) => x.cost + x.h;
+			let done: Snap[] = [];
+			let beam: Snap[] = [];
+			const stops: Hist[] = [];
+			// stage 1 (two-stage mode): spin zones one at a time, in the order the model ranks them, each
+			// carved forward. Each count of zones (none first, then one, two ...) is plowed out in stage 2,
+			// and the cheapest finished route wins: a zone pays only through the passes it saves later.
+			let prefix: Snap | null = snap();
+			const made: Pt[] = [];
+			let bestAll: Snap | null = null,
+				bestStops = 0;
+			for (let nz = 0; prefix && nz <= (P.zones && zoneSpots.length ? (P.maxZones ?? 4) : 0); nz++) {
+			if (nz > 0) {
+				restore(prefix);
+				const zo = zoneOptions(made, 99);
+				const cand = offered;
+				let next: Snap | null = null;
+				for (const o of zo) {
+					if (!o.Z) continue;
+					if (!carveZone(o.Z)) {
+						restore(prefix);
+						zoneSpots.splice(zoneSpots.indexOf(o.Z), 1);
+						continue;
+					}
+					made.push(o.Z);
+					next = snap(P.record ? [...prefix.hist, { cand, pick: cand.indexOf(o.f), state: prefix.g, costAt: prefix.cost }] : prefix.hist);
+					// the start before this one, had it stopped there: "no more zones"
+					stops.push({ cand, pick: cand.findIndex((x) => x[FREE_NW + 5] === 1), state: prefix.g, costAt: prefix.cost });
+					break;
+				}
+				prefix = next;
+				if (!prefix) break;
+			}
+			const stops0 = stops.length;
+			const st = prefix;
+			beam = [st];
+			done = [];
 			/** a finished route: the snow it couldn't get to counts at eight times what plowing it would
 			 *  take, not at the guess of the work left, so a route never wins by giving up early */
 			const finish = (x: Snap) => {
@@ -4435,9 +4545,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const cut = done.length ? Math.min(...done.map(f)) : Infinity;
 				beam = next.filter((x) => f(x) < cut).slice(0, W);
 			}
-			const best = (done.length ? done : beam).reduce((x, y) => (f(y) < f(x) ? y : x));
+			const best0 = (done.length ? done : beam).reduce((x, y) => (f(y) < f(x) ? y : x));
+			if (!bestAll || f(best0) < f(bestAll)) {
+				bestAll = best0;
+				bestStops = stops0;
+			}
+			}
+			const best = bestAll!;
 			restore(best);
-			P.record?.({ steps: best.hist, cost: f(best) });
+			// where it stopped making zones (if a later count was tried): a choice to learn too
+			const stopRec = stops[bestStops];
+			P.record?.({ steps: stopRec && stopRec.pick >= 0 ? [...best.hist, stopRec] : best.hist, cost: f(best) });
 		}
 
 		if (unmade) warnings.push(`${unmade} of the planned spin zones and corridor passes can't be made with these curves, so the lanes there run on to the edge and back out.`);

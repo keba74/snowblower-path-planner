@@ -29,6 +29,8 @@ const beam = +arg('--beam', '4');
 /** the teacher: a much wider search on each practice shape than the planner gets on the site */
 const teachBeam = +arg('--teach-beam', '12');
 const tries = +arg('--tries', '3');
+/** two-stage practice: spin zones first (chosen by the model), then the passes */
+const zones = args.includes('--zones');
 const t0 = Date.now();
 const timeLeft = () => minutes * 60000 - (Date.now() - t0);
 const stamp = () => `${((Date.now() - t0) / 60000).toFixed(1)} min`;
@@ -54,7 +56,7 @@ async function runAll(jobs: { shapeSeed: number; idx: number; model: FreeModel; 
 				const id = nextId++;
 				out[j] = await new Promise<Res>((res) => {
 					pending.set(id, res);
-					w.send({ id, beam, ...jobs[j] });
+					w.send({ id, beam, zones, ...jobs[j] });
 				});
 				pending.delete(id);
 			}

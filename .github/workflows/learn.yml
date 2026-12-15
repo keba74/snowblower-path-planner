@@ -11,6 +11,11 @@ on:
         required: false
         default: '330'
         type: string
+      zones:
+        description: Practise the two-stage way too (spin zones first, then the passes)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -33,6 +38,7 @@ jobs:
       - name: Train
         env:
           MINUTES: ${{ inputs.minutes }}
+          ZONES: ${{ inputs.zones }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -58,6 +64,7 @@ jobs:
           }
           prev=()
           [ -f /tmp/prev.json ] && prev=(--model /tmp/prev.json)
+          [ "$ZONES" = "true" ] && prev+=(--zones)
           npx tsx scripts/learn.ts --minutes "$m" "${prev[@]}" --out /tmp/res/out/free-model.json &
           pid=$!
           while kill -0 "$pid" 2>/dev/null; do
