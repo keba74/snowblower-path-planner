@@ -26,6 +26,8 @@ const inFile = arg('--model', '');
 const batch = +arg('--batch', '24');
 const testN = +arg('--test', '16');
 const beam = +arg('--beam', '4');
+/** the teacher: a much wider search on each practice shape than the planner gets on the site */
+const teachBeam = +arg('--teach-beam', '12');
 const tries = +arg('--tries', '3');
 const t0 = Date.now();
 const timeLeft = () => minutes * 60000 - (Date.now() - t0);
@@ -42,7 +44,7 @@ for (let i = 0; i < nW; i++) workers.push(fork(path.join(here, 'learn-worker.ts'
 let nextId = 0;
 const pending = new Map<number, (r: Res) => void>();
 for (const w of workers) w.on('message', (r: Res) => pending.get(r.id)?.(r));
-async function runAll(jobs: { shapeSeed: number; idx: number; model: FreeModel; tries: number; lanes: boolean }[]): Promise<Res[]> {
+async function runAll(jobs: { shapeSeed: number; idx: number; model: FreeModel; tries: number; lanes: boolean; beam?: number }[]): Promise<Res[]> {
 	const out: Res[] = new Array(jobs.length);
 	let k = 0;
 	await Promise.all(
@@ -93,7 +95,12 @@ async function test(model: FreeModel) {
 
 // ---------- the rounds ----------
 const prev: Saved | null = inFile && fs.existsSync(inFile) ? JSON.parse(fs.readFileSync(inFile, 'utf8')) : null;
-let model: FreeModel = prev?.model ?? startModel();
+// a model saved before more features were added: the new ones start at the hand-made rule
+const pad = (m: FreeModel): FreeModel => {
+	const s0 = startModel();
+	return { w: s0.w.map((x, i) => m.w[i] ?? x), v: s0.v.map((x, i) => m.v[i] ?? x) };
+};
+let model: FreeModel = prev ? pad(prev.model) : startModel();
 let saved: Saved;
 const save = () => {
 	fs.mkdirSync(path.dirname(outFile), { recursive: true });
@@ -102,7 +109,7 @@ const save = () => {
 const fmt = (t: { ratio: number; coverage: number; beat: number; n: number }) => `${(t.ratio * 100).toFixed(1)}% of lanes' battery, ${(t.coverage * 100).toFixed(1)}% cleared, better than lanes on ${t.beat} of ${t.n}`;
 
 (async () => {
-	console.log(`${nW} workers, ${minutes} minutes, batches of ${batch}, beam ${beam}, ${tries} tries per shape.`);
+	console.log(`${nW} workers, ${minutes} minutes, batches of ${batch}, teaching with beam ${teachBeam} and ${tries} tries per shape, testing with beam ${beam}.`);
 	let bestTest = await test(model);
 	console.log(`${stamp()} start: ${fmt(bestTest)} (lanes clear ${(bestTest.lanesCoverage * 100).toFixed(1)}%)`);
 	saved = prev ? { ...prev, test: bestTest } : { model, updated: new Date().toISOString(), rounds: 0, shapes: 0, test: bestTest, history: [] };
@@ -114,7 +121,7 @@ const fmt = (t: { ratio: number; coverage: number; beat: number; n: number }) =>
 	while (timeLeft() > Math.max(5 * 60000, roundMs * 1.3)) {
 		const tr = Date.now();
 		round++;
-		const rs = await runAll(Array.from({ length: batch }, (_, i) => ({ shapeSeed: round * 1000 + i, idx: i, model, tries, lanes: false })));
+		const rs = await runAll(Array.from({ length: batch }, (_, i) => ({ shapeSeed: round * 1000 + i, idx: i, model, tries, lanes: false, beam: teachBeam })));
 		const recs = rs.flatMap((r) => (r.best?.rec && r.best.bad === 0 ? [r.best.rec] : []));
 		data.push(recs);
 		if (data.length > 4) data.shift();

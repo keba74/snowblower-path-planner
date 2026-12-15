@@ -87,7 +87,7 @@ export interface FreeRecord {
 }
 /** what the hand-made rule weighs: its own cost per metre of snow (log), and a little bonus for
  *  going on beside the last pass; the rest start at nothing for the learning to set */
-export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0];
+export const FREE_W0 = [1, Math.log(0.7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 export const FREE_V0 = [1.8, 0, 0, 0, 0];
 
 export type StepKind = 'plow' | 'reverse' | 'transit' | 'pivot';
@@ -4101,8 +4101,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			let pool: Pt[][] = [];
 			/** each pass's direction (index) and across position, for the strips */
 			const meta = new Map<Pt[], { di: number; v: number }>();
-			for (let d = 0, di = 0; d < 180; d += 15, di++) {
-				const th = ((d + off) * Math.PI) / 180,
+			// passes every 15°, and along each edge longer than 2 m (the way the patterns line their lanes up)
+			const ths: number[] = [];
+			for (let d = 0; d < 180; d += 15) ths.push(((d + off) * Math.PI) / 180);
+			for (let k = 0; k < A.outer.length; k++) {
+				const e = sub(A.outer[(k + 1) % A.outer.length], A.outer[k]);
+				if (len(e) < 2) continue;
+				let th = Math.atan2(e[1], e[0]);
+				th = ((th % Math.PI) + Math.PI) % Math.PI;
+				if (ths.every((t) => Math.abs(wrap(2 * (t - th))) > 0.07)) ths.push(th);
+			}
+			for (let di = 0; di < ths.length; di++) {
+				const th = ths[di],
 					nn: Pt = [-Math.sin(th), Math.cos(th)];
 				for (const line of laneSegs(Q, th, s, hw))
 					for (const [a, b] of line)
@@ -4121,6 +4131,20 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				let n = 0;
 				for (let k = 0; k < E.ins.length; k++) if (E.ins[k] && E.clr[k] < 0) n++;
 				return n * E.cell * E.cell;
+			};
+			/** the snow beside a pass, one pass width to each side: less, then more (a thin strip of snow
+			 *  left between passes costs a pass of its own later) */
+			const sliver = (q: Pt[]): number[] => {
+				const a = q[0],
+					b = q[q.length - 1],
+					u = sub(b, a),
+					L = len(u) || 1,
+					nn: Pt = [-u[1] / L, u[0] / L];
+				const sh = [1, -1].map((sg) => {
+					const o = mul(nn, sg * s);
+					return freshShare(E, [add(a, o), add(b, o)], hw).share;
+				});
+				return [Math.min(...sh), Math.max(...sh)];
 			};
 			/** what was on offer at the last options() call, for the record */
 			let offered: number[][] = [];
@@ -4190,7 +4214,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						par,
 						Math.min(3, fin(dM) / 10),
 						Math.max(-1, Math.min(1, fin(dB - dA) / pL)),
-						rd ? 1 : 0
+						rd ? 1 : 0,
+						...sliver(c.q)
 					];
 					let sc = 0;
 					for (let i = 0; i < f.length; i++) sc += (Wt[i] ?? 0) * f[i];

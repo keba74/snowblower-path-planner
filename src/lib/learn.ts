@@ -107,7 +107,9 @@ export function randomShape(rnd: Rnd, i = 0): Practice {
 		const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
 		out = [(b[1] - a[1]) / L, -(b[0] - a[0]) / L]; // right of a counter-clockwise edge is outside
 		let ok = true;
-		for (let d = 0.3; d <= 3; d += 0.3) if (!inPoly([m[0] - out[0] * d, m[1] - out[1] * d])) ok = false;
+		// straight in for 4 m, with 1.5 m to each side once inside (room to turn)
+		for (let d = 0.3; d <= 4; d += 0.3) if (!inPoly([m[0] - out[0] * d, m[1] - out[1] * d])) ok = false;
+		for (const sd of [-1.5, 1.5]) if (!inPoly([m[0] - out[0] * 2.5 + out[1] * sd, m[1] - out[1] * 2.5 - out[0] * sd])) ok = false;
 		if (ok) break;
 	}
 	return {
