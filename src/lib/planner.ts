@@ -58,6 +58,8 @@ export interface PlanOptions {
 	/** Keith's rule: at the end of a pass with snow both sides, carve a trident (spin hole) and turn,
 	 *  rather than back down the whole pass; back out only where no trident fits. Default on. */
 	turnFirst?: boolean;
+	/** a run goes on from this area to others: end on the turning pad, not out at the entry */
+	stayAtHub?: boolean;
 	/** Trident turns: the old turning pad at the entry instead of a trident at the end of the drive in */
 	entryPad?: boolean;
 	/** free search: which try this is (0: no randomness) */
@@ -205,6 +207,8 @@ export interface PlanResult {
 	/** the turning pad's spin point, if there is room for one */
 	hub: Pt | null;
 	hubD: number;
+	/** it stops on the turning pad (stayAtHub) instead of driving out to the entry */
+	endsAtHub?: boolean;
 	warnings: string[];
 	stats: PlanStats;
 }
@@ -306,7 +310,7 @@ function cum(pts: Pt[]): number[] {
 	return c;
 }
 
-function pointAt(pts: Pt[], d: number): { p: Pt; h: number } {
+export function pointAt(pts: Pt[], d: number): { p: Pt; h: number } {
 	const c = cum(pts);
 	if (d <= 0) return { p: pts[0], h: angOf(sub(pts[1], pts[0])) };
 	for (let i = 1; i < pts.length; i++) {
@@ -320,7 +324,7 @@ function pointAt(pts: Pt[], d: number): { p: Pt; h: number } {
 }
 
 /** Sub-polyline from distance d0 to d1, reversed when d1 < d0. */
-function slice(pts: Pt[], d0: number, d1: number): Pt[] {
+export function slice(pts: Pt[], d0: number, d1: number): Pt[] {
 	const rev = d1 < d0,
 		a = Math.min(d0, d1),
 		b = Math.max(d0, d1),
@@ -1135,6 +1139,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let entrySpine: PNode | null = null;
 	let hub: Pt = entry; // the spin point, once a pad exists
 	let hubD = -1; // its distance along the entry spine, -1 while there is nowhere to spin
+	/** the plan ends on the turning pad (stayAtHub), not back at the entry */
+	let endsAtHub = false;
 	function entryFamily() {
 		family(null);
 		let L = reach(entry, dir(h0));
@@ -3052,8 +3058,38 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				curNode = entrySpine;
 				curD = hubD;
 			}
+			// Keith's rule: forwards out, not backing down the drive in. It turns round on the pad and
+			// drives out (or stays on the pad, where the run goes on to another area from here).
+			if (turnFirst && entrySpine) {
+				goTo(entrySpine, hubD);
+				if (P.stayAtHub) {
+					endsAtHub = true;
+					return;
+				}
+				const out = slice(entrySpine.pts, hubD, 0);
+				if (polyLen(out) > 0.05) {
+					pivot(hub, angOf(sub(out[1], out[0])), 'Turn round on the turning pad');
+					move('transit', out, 'Drive out along the drive in');
+				}
+				curNode = null;
+				curD = 0;
+				return;
+			}
 		}
 		goTo(null, 0);
+	}
+	/** back to the dock: forwards to it, turn round there and back in (how the Yarbo docks) */
+	function dockIn() {
+		if (!dock) return;
+		if (!turnFirst || len(sub(entry, dock)) < 1.2) {
+			move('reverse', [entry, dock], 'Back up to the dock');
+			return;
+		}
+		const u = mul(sub(entry, dock), 1 / len(sub(entry, dock))),
+			D1 = add(dock, mul(u, 1));
+		move('transit', [entry, D1], 'Drive to the dock');
+		pivot(D1, angOf(u), 'Turn round at the dock');
+		move('reverse', [D1, dock], 'Back into the dock');
 	}
 	// every pattern: on to the next pass by the tree or straight over cleared ground, whichever is
 	// shorter, and turn off into cleared room instead of backing all the way out where it can
@@ -4887,7 +4923,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	}
 	if (!ideal) runLaps();
 	goHome();
-	if (dock) move('reverse', [entry, dock], 'Back up to the dock');
+	dockIn();
 	flush();
 	simulate(0);
 
@@ -4927,7 +4963,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const start = seq.length;
 		if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 		idealRun(redo.map((st) => st.pts));
-		if (dock) move('reverse', [entry, dock], 'Back up to the dock');
+		dockIn();
 		flush();
 		simulate(start);
 		secondPasses += redo.length;
@@ -4941,7 +4977,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 		for (const nd of redo) pass(nd, true);
 		goHome();
-		if (dock) move('reverse', [entry, dock], 'Back up to the dock');
+		dockIn();
 		flush();
 		simulate(start);
 		secondPasses += redo.length;
@@ -5015,6 +5051,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		h0,
 		hub: hubD >= 0 ? hub : null,
 		hubD,
+		endsAtHub,
 		warnings,
 		stats: {
 			coverage: G.nIn ? nClr / G.nIn : 0,

@@ -6,7 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
-import { plan, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
+import { plan, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
 
 export interface AreaXY {
 	id: string;
@@ -156,6 +156,8 @@ export function buildRun(
 	const byId = new Map(areas.map((a) => [a.id, a]));
 	const runSet = new Set(runAreaIds.filter((id) => byId.has(id)));
 	const halfFoot = spinRadius(full.machineLen, full.machineWid);
+	/** Keith's rule (on unless unticked, not the Ideal): forwards home, turning round to back into the dock */
+	const fwdHome = opts.turnFirst !== false && opts.mode !== 'ideal';
 	const empty: RunResult = {
 		steps: [],
 		grids: [],
@@ -260,7 +262,10 @@ export function buildRun(
 		const entry = pathPts[pathPts.length - 1],
 			h = headingAtEnd(pathPts);
 		const ao = { ...opts, ...(areaOpts[id] ?? {}) };
-		let res = plan(area, entry, { ...ao, entryHeading: h }, null);
+		// Keith's rule: where the run goes on from here to other areas, it waits on the turning pad
+		// rather than driving out and back in again
+		const stay = fwdHome && children(id).length > 0;
+		let res = plan(area, entry, { ...ao, entryHeading: h, stayAtHub: stay }, null);
 		// Too little room straight ahead (a small area, or a pathway aimed at a near edge):
 		// curve the end of the pathway toward open ground, as gently as fits.
 		if ('error' in res && res.error.startsWith('Driving straight in')) {
@@ -272,7 +277,7 @@ export function buildRun(
 						a = arc(entry, h, th, Rr);
 					if (!a.every((q) => inside(q, area))) continue;
 					if (tries++ > 10) break bend;
-					const r2 = plan(area, a[a.length - 1], { ...ao, entryHeading: h + th }, null);
+					const r2 = plan(area, a[a.length - 1], { ...ao, entryHeading: h + th, stayAtHub: stay }, null);
 					if ('error' in r2) continue;
 					res = r2;
 					pathPts = pathPts.concat(a.slice(1));
@@ -425,6 +430,7 @@ export function buildRun(
 			.filter((k) => plans.has(k))
 			.sort((x, y) => reach(y) - reach(x));
 		const { entry, h0, hub } = ap.res;
+		let atHub = !!ap.res.endsAtHub;
 		for (const k of kids) {
 			const cp = plans.get(k)!;
 			const S = cp.pathPts[0],
@@ -450,7 +456,7 @@ export function buildRun(
 				continue;
 			}
 			// out: entry spine to the pad, then waypoints, then line up with the pathway
-			push({ kind: 'transit', pts: [entry, hub], label: `${ap.area.name}: drive to the turning pad` });
+			if (!atHub) push({ kind: 'transit', pts: [entry, hub], label: `${ap.area.name}: drive to the turning pad` });
 			for (let i = 1; i < wp.length; i++) {
 				pivot(wp[i - 1], angOf(sub(wp[i], wp[i - 1])), `${ap.area.name}: spin on cleared ground`, i === 1);
 				push({ kind: 'transit', pts: [wp[i - 1], wp[i]], label: `${ap.area.name}: drive over cleared ground` });
@@ -462,15 +468,30 @@ export function buildRun(
 			}
 			plowPath(cp.link.path.name, cp.pathPts, cleared, kids.filter((x) => x !== k).map((x) => byId.get(x)!));
 			visit(k);
-			// back home to this area's entry: back up the pathway, retrace the route
-			push({ kind: 'reverse', pts: cp.pathPts.slice().reverse(), label: `Back up along pathway ${cp.link.path.name}` });
-			if (len(sub(S, P)) > 0.01) push({ kind: 'reverse', pts: [S, P], label: `${ap.area.name}: back up off the pathway` });
+			// back home to this area's entry: back along the pathway (forwards, Keith's rule: the area
+			// behind it ends facing out), retrace the route
+			if (fwdHome) {
+				push({ kind: 'transit', pts: cp.pathPts.slice().reverse(), label: `Drive back along pathway ${cp.link.path.name}` });
+				if (len(sub(S, P)) > 0.01) push({ kind: 'transit', pts: [S, P], label: `${ap.area.name}: drive off the pathway` });
+			} else {
+				push({ kind: 'reverse', pts: cp.pathPts.slice().reverse(), label: `Back up along pathway ${cp.link.path.name}` });
+				if (len(sub(S, P)) > 0.01) push({ kind: 'reverse', pts: [S, P], label: `${ap.area.name}: back up off the pathway` });
+			}
 			for (let i = wp.length - 1; i >= 1; i--) {
 				pivot(wp[i], angOf(sub(wp[i - 1], wp[i])), `${ap.area.name}: spin on cleared ground`);
 				push({ kind: 'transit', pts: [wp[i], wp[i - 1]], label: `${ap.area.name}: drive over cleared ground` });
 			}
+			if (ap.res.endsAtHub) {
+				atHub = true;
+				continue;
+			}
 			pivot(hub, h0, `${ap.area.name}: spin on the turning pad`, true);
 			push({ kind: 'reverse', pts: [hub, entry], label: `${ap.area.name}: back up to where the pathway comes in` });
+		}
+		// done here: turn round on the pad and drive out to where the pathway comes in
+		if (ap.res.endsAtHub && hub) {
+			pivot(hub, angOf(sub(entry, hub)), `${ap.area.name}: turn round on the turning pad`, true);
+			push({ kind: 'transit', pts: [hub, entry], label: `${ap.area.name}: drive out to the pathway` });
 		}
 	}
 
@@ -482,7 +503,15 @@ export function buildRun(
 		if (i > 0) pivot(dock, angOf(sub(cp.pathPts[1], cp.pathPts[0])), 'Turn at the dock', true);
 		plowPath(cp.link.path.name, cp.pathPts, cleared, []);
 		visit(k);
-		push({ kind: 'reverse', pts: cp.pathPts.slice().reverse(), label: `Back up along pathway ${cp.link.path.name} to the dock` });
+		if (fwdHome && polyLen(cp.pathPts) > 1.2) {
+			// forwards to the dock, turn round there and back in (how the Yarbo docks)
+			const back = cp.pathPts.slice().reverse(),
+				L = polyLen(back),
+				D1 = pointAt(back, L - 1).p;
+			push({ kind: 'transit', pts: slice(back, 0, L - 1), label: `Drive back along pathway ${cp.link.path.name} to the dock` });
+			pivot(D1, angOf(sub(D1, dock)), 'Turn round at the dock', true);
+			push({ kind: 'reverse', pts: [D1, dock], label: 'Back into the dock' });
+		} else push({ kind: 'reverse', pts: cp.pathPts.slice().reverse(), label: `Back up along pathway ${cp.link.path.name} to the dock` });
 	});
 
 	// headings before each spin, and drop spins that change nothing
