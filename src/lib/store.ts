@@ -39,6 +39,8 @@ export interface AreaState {
 	outer: LL[];
 	holes: LL[][];
 	throwEdges: number[];
+	/** places where the real machine got stuck: no spins there */
+	stuck?: LL[];
 }
 
 /** A pathway: a line the robot plows from the dock or one area into another. */

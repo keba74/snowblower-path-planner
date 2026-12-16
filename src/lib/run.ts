@@ -6,7 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
-import { plan, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
+import { plan, STUCK_R, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
 
 export interface AreaXY {
 	id: string;
@@ -14,6 +14,7 @@ export interface AreaXY {
 	outer: Pt[];
 	holes: Pt[][];
 	throwEdges: number[];
+	stuck?: Pt[];
 }
 
 export interface PathXY {
@@ -297,7 +298,10 @@ export function buildRun(
 	}
 
 	// ----- routes over an area's cleared ground, spinning only where the spin circle is clear -----
+	// places where the real machine got stuck: no spins near them, on any route
+	const allStuck = areas.flatMap((a) => a.stuck ?? []);
 	function spinnable(g: Grid, p: Pt) {
+		if (allStuck.some((q) => len(sub(q, p)) < halfFoot + STUCK_R)) return false;
 		const k = cellAt(g, p);
 		// the ideal reference spins anywhere inside the area
 		if (opts.mode === 'ideal') return k >= 0 && g.ins[k] === 1;

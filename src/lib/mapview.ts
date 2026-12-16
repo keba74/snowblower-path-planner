@@ -5,7 +5,7 @@ import { CORE, pivotBack } from './planner';
 import type { CorridorPlan } from './cells';
 import type { SiteState } from './store';
 
-export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | null;
+export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | 'stuck' | null;
 
 export interface MapHandlers {
 	click(ll: LL): void;
@@ -108,6 +108,11 @@ export class MapView {
 							h.edgeToggled(i);
 						});
 			});
+			// places where the real machine got stuck: no spins near them
+			for (const q of a.stuck ?? []) {
+				L.circle(q, { radius: 0.6, color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.35, interactive: false }).addTo(this.gShape);
+				L.circleMarker(q, { radius: 4, color: '#fff', weight: 1, fillColor: C.bad, fillOpacity: 1, interactive: false }).addTo(this.gShape);
+			}
 			a.holes.forEach((hole, hi) => {
 				L.polygon(hole, { color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.25 })
 					.addTo(this.gShape)

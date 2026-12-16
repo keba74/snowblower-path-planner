@@ -39,7 +39,7 @@ export function optsOf(p: Params): Partial<PlanOptions> {
 export function optSigOf(S: SiteState): string {
 	const p = paramsOf(S);
 	return JSON.stringify([
-		S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges]),
+		S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges, a.stuck ?? []]),
 		S.paths.map((x) => x.pts),
 		S.dock,
 		runIdsOf(S),
@@ -54,7 +54,7 @@ export function planInput(S: SiteState): OptInput | null {
 	const p = paramsOf(S);
 	const f = new LocalFrame([...areas.flatMap((a) => a.outer), S.dock] as LL[]);
 	return {
-		areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+		areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY) })),
 		paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
 		dock: f.toXY(S.dock as LL),
 		runIds: runIdsOf(S),

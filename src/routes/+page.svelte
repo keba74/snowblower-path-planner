@@ -53,6 +53,7 @@
 		entry: 'Tap the point inside the area where the robot drives in from the dock. It drives there straight, forward only.',
 		path: 'A pathway joins two areas, or the dock and an area. Tap its start, the bends and its end; ends just short of an area are carried in. Press Finish when done.',
 		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
+		stuck: 'Tap where your Yarbo really got stuck, inside the selected area. The plans never spin near these spots (red). Tap a spot again to remove it.',
 		none: 'Tap an area to select it. Untick “Lock edges” to move points: drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
 	};
 
@@ -276,7 +277,7 @@
 	function runArgs(f: LocalFrame, areas: AreaState[], mode: Mode) {
 		const [base, ao] = mode === 'best' ? (['lanes', optOk ? $state.snapshot(p.opt!.areaOpts) : {}] as const) : ([mode, {}] as const);
 		return {
-			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY) })),
 			paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
 			dock: S.dock ? f.toXY(S.dock as LL) : null,
 			runIds: [...runIds],
@@ -860,6 +861,18 @@
 						if (tool === 'path' && !draft.length && S.dock && metres(ll, S.dock) < 4) ll = [...S.dock] as LL;
 						draft = [...draft, ll];
 						redrawShape();
+					} else if (tool === 'stuck') {
+						if (!active) return;
+						const a = active;
+						const list = a.stuck ?? [];
+						const near = list.findIndex((q) => metres(q, ll) < 1.5);
+						if (near >= 0) a.stuck = list.filter((_, i) => i !== near);
+						else if (areaAt(ll)?.id === a.id) a.stuck = [...list, ll];
+						else {
+							hint = 'Tap inside the selected area.';
+							return;
+						}
+						changed();
 					} else if (tool === 'entry') {
 						if (!S.dock) {
 							hint = 'Set the dock first, then the entry point.';
@@ -1013,6 +1026,7 @@
 		</div>
 		<div class="row">
 			<button class:on={tool === 'throw'} onclick={() => setTool('throw')} disabled={!active}>Throw edges</button>
+			<button class:on={tool === 'stuck'} onclick={() => setTool('stuck')} disabled={!active}>Stuck spots</button>
 		</div>
 		<label class="check"
 			><input type="checkbox" bind:checked={locked} onchange={redrawShape} /> Lock edges, pathways and dock (untick to move their points)</label

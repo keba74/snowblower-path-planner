@@ -20,7 +20,11 @@ export interface Area {
 	outer: Pt[];
 	holes: Pt[][];
 	throwEdges: number[];
+	/** places where the real machine got stuck (Keith marks them): it never spins near them */
+	stuck?: Pt[];
 }
+/** how far round a marked stuck place no spin circle may reach, m */
+export const STUCK_R = 0.6;
 
 export interface PlanOptions {
 	mode: Mode;
@@ -2175,8 +2179,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	};
 	const QUARTER = 3 * FT; // a 90° spin costs about as much battery as 3 ft of driving
 	const spinR = halfFoot + 0.5 * E.cell;
+	const stuckAt = area.stuck ?? [];
+	/** a spin round c would reach a place where the real machine got stuck */
+	const nearStuck = (c: Pt) => stuckAt.some((q) => len(sub(q, c)) < halfFoot + STUCK_R);
 	function spinIn(p: Pt): boolean {
 		if (hubD >= 0 && len(sub(p, hub)) < 0.05) return true; // the turning pad
+		if (nearStuck(p)) return false;
 		const F = Ef,
 			rIn = halfFoot,
 			rClr = halfFoot - F.cell;
@@ -3966,7 +3974,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							break;
 						}
 					}
-				for (const o of [...given, ...opts.slice(0, 16)]) {
+				for (const o of [...given, ...opts.slice(0, 16), ...opts.slice(16)]) {
 					const a = o.rev ? o.sg.b : o.sg.a,
 						b = o.rev ? o.sg.a : o.sg.b;
 					const nv = len(sub(a, p)) < 0.03 && Math.abs(wrap(angOf(sub(b, a)) - h)) < 0.02 ? { steps: [] } : navPlan(a, angOf(sub(b, a)), 25);
@@ -3976,6 +3984,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						break;
 					}
 				}
+			}
+			// nothing it can get onto with spins on cleared ground only (a stuck spot in the way): those
+			// lanes are left out rather than turned onto on snow
+			if (ring && !nvPick) {
+				warnings.push(`${left0.length} of the lanes can't be reached without spinning where it isn't cleared (or near a stuck spot), so they are left out.`);
+				break;
 			}
 			const { sg, rev } = best!;
 			if (ring) ringOrderOut.push(rev ? -(segs.indexOf(sg) + 1) : segs.indexOf(sg) + 1);
@@ -5388,7 +5402,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, hw, idx);
 		if (way) st.way = way;
 		// safe when the whole circle is cleared, or the body's sweep that way is
-		st.ok = spinOK(G, st.at!, halfFoot - G.cell, idx, SLIVER) || !!way;
+		st.ok = (spinOK(G, st.at!, halfFoot - G.cell, idx, SLIVER) || !!way) && !nearStuck(st.at!);
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
