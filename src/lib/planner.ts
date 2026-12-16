@@ -3919,6 +3919,50 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		// back to the entry, facing in, ready to back out to the dock
 		if (ring) {
+			// the corners outside the rounded band (Keith): straight in to the edges from the band, plowing,
+			// and back out along its own track, nearest first, on the way back towards the entry
+			{
+				const pokes: { S: Pt; E: Pt }[] = [];
+				for (const ring0 of rings0) {
+					const n = ring0.length;
+					for (let i = 0; i < n; i++) {
+						const V = ring0[i],
+							a = sub(ring0[(i - 1 + n) % n], V),
+							b = sub(ring0[(i + 1) % n], V),
+							ua = mul(a, 1 / (len(a) || 1)),
+							ub = mul(b, 1 / (len(b) || 1)),
+							th = Math.acos(Math.max(-1, Math.min(1, dot2(ua, ub))));
+						if (th > (150 * Math.PI) / 180 || th < 0.2) continue;
+						let u = add(ua, ub);
+						u = mul(u, 1 / (len(u) || 1));
+						const E = add(V, mul(u, (P.margin + hw) / Math.sin(th / 2)));
+						// it must be an outside corner (the bisector points into the area)
+						if (!inside(E, A)) continue;
+						const S = add(V, mul(u, (ringMid + hw) / Math.sin(th / 2) + BACK));
+						if (!inside(S, A) || len(sub(S, E)) < 0.3) continue;
+						pokes.push({ S, E });
+					}
+				}
+				while (pokes.length) {
+					sync();
+					let bi = 0;
+					pokes.forEach((q, i) => {
+						if (len(sub(q.S, p)) + 0.5 * len(sub(q.S, entry)) < len(sub(pokes[bi].S, p)) + 0.5 * len(sub(pokes[bi].S, entry))) bi = i;
+					});
+					const { S, E } = pokes.splice(bi, 1)[0];
+					const fr = freshRange([S, E]);
+					if (!fr || fr[1] - fr[0] < 0.2) continue;
+					const nv = navPlan(S, angOf(sub(E, S)), 25);
+					if (!nv) continue;
+					apply(nv.steps);
+					sync();
+					const pl = plowR([S, E], 'Into the corner');
+					if (pl) {
+						move('reverse', slice([S, E], 0, pl.d1).reverse(), 'Back out of the corner along its own track');
+						sync();
+					}
+				}
+			}
 			// a spot on the band near the entry to turn round on (the turning pad for the run on from here)
 			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
 			let Hp: Pt | null = null,
