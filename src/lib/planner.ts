@@ -56,6 +56,8 @@ export interface PlanOptions {
 	ringFirst?: boolean;
 	/** internal: edge ring first with the old order (nearest lane next from the start), to compare */
 	ringNear?: boolean;
+	/** internal: edge ring first, the lane order to follow (segment number + 1, negative: the other way) */
+	ringOrder?: number[];
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
@@ -214,6 +216,10 @@ export interface PlanResult {
 	hubD: number;
 	/** it stops on the turning pad (stayAtHub) instead of driving out to the entry */
 	endsAtHub?: boolean;
+	/** edge ring first: the lane order it took (as ringOrder), for the repair pass */
+	ringOrder?: number[];
+	/** edge ring first: each lane's two ends, numbered as in ringOrder */
+	ringSegs?: [Pt, Pt][];
 	warnings: string[];
 	stats: PlanStats;
 }
@@ -903,6 +909,89 @@ export function findSpine(A: Shape, throwSet: Set<number>, s: number, hw: number
 	return best && { th: best.th, line: best.line };
 }
 
+/**
+ * Edge ring first, the repair pass (Keith: trace the plan, fix the weak spots, plan again). The finished
+ * lane order is looked over for the costliest hops between lanes; other orders that would shorten
+ * them (a stretch of lanes taken the other way round, or one lane moved elsewhere) are tried by
+ * planning the whole area again, and each change is kept only if it really costs less.
+ */
+function ringRepair(
+	area: Area,
+	entry: Pt,
+	opts: Partial<PlanOptions>,
+	dock: Pt | null,
+	r0: PlanResult,
+	idx: number,
+	dirs: (number | undefined)[],
+	effort: (r: PlanResult) => number
+): PlanResult {
+	const base = { ...opts, laneDir: dirs[Math.floor(idx / 2)], ringNear: idx % 2 === 1 };
+	let cur = r0;
+	for (let round = 0; round < 6; round++) {
+		const ord = cur.ringOrder,
+			S = cur.ringSegs;
+		if (!ord || !S || ord.length < 3) break;
+		const st = (e: number) => (e > 0 ? S[e - 1][0] : S[-e - 1][1]),
+			en = (e: number) => (e > 0 ? S[e - 1][1] : S[-e - 1][0]),
+			c = (x: number, y: number) => len(sub(en(x), st(y)));
+		const n = ord.length,
+			moves: { gain: number; o: number[] }[] = [];
+		// what each hop from one lane to the next really cost in the plan (getting round, spins, backing)
+		const hop = new Array(n).fill(0),
+			lastOf = new Array(n + 1).fill(-1),
+			firstOf = new Array(n + 1).fill(-1);
+		cur.steps.forEach((x, i) => {
+			const m = x.kind === 'plow' ? /^Lane (\d+)$/.exec(x.label) : null;
+			if (!m) return;
+			const k = +m[1];
+			if (k > n) return;
+			if (firstOf[k] < 0) firstOf[k] = i;
+			lastOf[k] = i;
+		});
+		for (let k = 1; k < n; k++)
+			if (lastOf[k] >= 0 && firstOf[k + 1] > lastOf[k])
+				for (let i = lastOf[k] + 1; i < firstOf[k + 1]; i++) {
+					const x = cur.steps[i];
+					hop[k - 1] += x.kind === 'pivot' ? 0.5 : polyLen(x.pts);
+				}
+		// the weak spots: the costliest hops, worst first
+		const weak = hop
+			.map((v, i) => ({ v, i }))
+			.filter((x) => x.v > 3)
+			.sort((x, y) => y.v - x.v)
+			.slice(0, 4);
+		for (const { v, i } of weak) {
+			// after lane i, a lane that starts near where lane i ends, moved there (either way round), or
+			// the stretch from i+1 to it taken the other way round
+			const E = en(ord[i]);
+			const near = ord
+				.map((e, m) => ({ m, e, d: Math.min(len(sub(st(e), E)), len(sub(st(-e), E))) }))
+				.filter((x) => x.m > i + 1)
+				.sort((x, y) => x.d - y.d)
+				.slice(0, 3);
+			for (const { m, e, d } of near) {
+				const ee = len(sub(st(e), E)) <= len(sub(st(-e), E)) ? e : -e;
+				// (only up to the change: from there on it picks its own way again)
+				moves.push({ gain: v - d, o: [...ord.slice(0, i + 1), ee] });
+				moves.push({ gain: v - d - 0.1, o: [...ord.slice(0, i + 1), ...ord.slice(i + 1, m + 1).reverse().map((x) => -x)] });
+			}
+		}
+		moves.sort((x, y) => y.gain - x.gain);
+		let better: PlanResult | null = null;
+		for (const mv of moves.slice(0, 5)) {
+			const r = planOne(area, entry, { ...base, ringOrder: mv.o }, dock);
+			if ('error' in r) continue;
+			if (r.stats.badSpin <= cur.stats.badSpin && r.stats.coverage >= cur.stats.coverage - 0.005 && effort(r) < effort(cur) - 0.5) {
+				better = r;
+				break;
+			}
+		}
+		if (!better) break;
+		cur = better;
+	}
+	return cur;
+}
+
 function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	if (opts.mode === 'free' && opts.seed === undefined) {
 		// several tries, the first without randomness; keep the cheapest that clears about as much as any
@@ -969,7 +1058,8 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const rs = [undefined, a, a + Math.PI / 2]
 			.flatMap((d) => [false, true].map((near) => planOne(area, entry, { ...opts, laneDir: d, ringNear: near }, dock)))
 			.filter((r): r is PlanResult => !('error' in r));
-		const best = rs.length ? pick(rs) : null;
+		let best = rs.length ? pick(rs) : null;
+		if (best) best = ringRepair(area, entry, opts, dock, best, rs.indexOf(best), [undefined, a, a + Math.PI / 2], effort);
 		// the band pays on wide areas; on narrow ones another pattern may cost less, so the cheaper wins
 		// (Trident turns is slow, so only where neither the ring nor lanes do the job cleanly)
 		const clean = (r: PlanResult | null) => !!r && r.stats.badSpin === 0 && r.stats.coverage >= 0.9;
@@ -3559,6 +3649,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Not something the real machine can always do: it is the yardstick the other patterns are
 	// measured against. Lanes run across the area one line apart, far from a throw line first, each
 	// taken from whichever end is nearer; between lanes it spins, drives over and spins again.
+	const ringOrderOut: number[] = [];
+	const ringSegsOut: [Pt, Pt][] = [];
 	function idealRun(redo?: Pt[][]) {
 		type Seg = { a: Pt; b: Pt; d: number; part: number };
 		const segs: Seg[] = [];
@@ -3811,6 +3903,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 		}
 		const quarter = (a: number, b: number) => Math.round(Math.abs(wrap(b - a)) / (Math.PI / 2) - 1e-6);
+		if (ring) for (const g of segs) ringSegsOut.push([g.a, g.b]);
 		const left0 = segs.slice();
 		let k = 0,
 			curPart = -1;
@@ -3863,7 +3956,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (ring) {
 				sync();
 				opts.sort((x, y) => x.c - y.c);
-				for (const o of opts.slice(0, 16)) {
+				// the repair pass: the lane order it was given, as far as it can follow it
+				const given: typeof opts = [];
+				if (P.ringOrder)
+					for (const e of P.ringOrder) {
+						const g = segs[Math.abs(e) - 1];
+						if (g && left0.includes(g)) {
+							given.push({ sg: g, rev: e < 0, c: 0 });
+							break;
+						}
+					}
+				for (const o of [...given, ...opts.slice(0, 16)]) {
 					const a = o.rev ? o.sg.b : o.sg.a,
 						b = o.rev ? o.sg.a : o.sg.b;
 					const nv = len(sub(a, p)) < 0.03 && Math.abs(wrap(angOf(sub(b, a)) - h)) < 0.02 ? { steps: [] } : navPlan(a, angOf(sub(b, a)), 25);
@@ -3875,6 +3978,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			}
 			const { sg, rev } = best!;
+			if (ring) ringOrderOut.push(rev ? -(segs.indexOf(sg) + 1) : segs.indexOf(sg) + 1);
 			left0.splice(left0.indexOf(sg), 1);
 			curPart = sg.part;
 			const a = rev ? sg.b : sg.a,
@@ -5338,6 +5442,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		hub: hubD >= 0 ? hub : null,
 		hubD,
 		endsAtHub,
+		ringOrder: ringMode ? ringOrderOut : undefined,
+		ringSegs: ringMode ? ringSegsOut : undefined,
 		warnings,
 		stats: {
 			coverage: G.nIn ? nClr / G.nIn : 0,
