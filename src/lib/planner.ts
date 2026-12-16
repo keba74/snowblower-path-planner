@@ -2364,7 +2364,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				h = st.heading!;
 			} else if (st.pts.length >= 2) {
 				// with Keith's rule, backing up counts double: turning and going forwards wins where it can
-				c += polyLen(st.pts) * (turnFirst && st.kind === 'reverse' ? 2 : 1);
+				c += polyLen(st.pts);
 				h = poseAfter([st], st.pts[0], h).h;
 			}
 		}
@@ -2787,7 +2787,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (turnFirst && lastPlow) {
 			padC = null;
 			const n0 = raw.length;
-			forkPad(lastPlow, true);
+			forkPad(lastPlow);
 			forkSpots.length = 0;
 			syncPose();
 			// having turned, plow the snow beside it on the way back (Keith: not back over cleared ground)
@@ -2969,7 +2969,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					best = { plan, cost, d, sg, score: cost / k };
 				}
 		}
-		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && !turnFirst && best.cost >= backCost)) return;
+		if (!best || best.score > FORK_MAX || (!P.padAlways && !force && best.cost >= backCost)) return;
 		// the prongs in the order they start along the track, from the end back
 		const plan = best.plan.slice().sort((x, y) => x.b - y.b);
 		let at = L,
