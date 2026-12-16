@@ -966,11 +966,16 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const rs = [planOne(area, entry, opts, dock), planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((r): r is PlanResult => !('error' in r));
 		const best = rs.length ? pick(rs) : null;
 		// the band pays on wide areas; on narrow ones another pattern may cost less, so the cheaper wins
-		const others = (['trident', 'lanes'] as const).map((m) => plan(area, entry, { ...opts, mode: m }, dock)).filter((r): r is PlanResult => !('error' in r));
+		// (Trident turns is slow, so only where neither the ring nor lanes do the job cleanly)
+		const clean = (r: PlanResult | null) => !!r && r.stats.badSpin === 0 && r.stats.coverage >= 0.9;
+		const lanes = plan(area, entry, { ...opts, mode: 'lanes' }, dock);
+		const lanesR = 'error' in lanes ? null : lanes;
+		const tri = clean(best) || clean(lanesR) ? null : plan(area, entry, { ...opts, mode: 'trident' }, dock);
+		const others = [tri && !('error' in tri) ? tri : null, lanesR].filter((r): r is PlanResult => !!r);
 		const all = [...(best ? [best] : []), ...others];
 		if (!all.length) return planOne(area, entry, opts, dock);
 		const b = pick(all);
-		if (b !== best) b.warnings.unshift(`The edge ring costs more here (or doesn't fit), so this area uses ${others.indexOf(b) === 0 ? 'Trident turns' : 'Straight lanes'} instead.`);
+		if (b !== best) b.warnings.unshift(`The edge ring costs more here (or doesn't fit), so this area uses ${b === lanesR ? 'Straight lanes' : 'Trident turns'} instead.`);
 		return b;
 	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
@@ -3713,7 +3718,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		};
 		if (ring) {
 			sync();
-			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R));
+			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
 			// lap j's line, corners rounded both ways so no lap turns sharply on fresh snow
 			const lapLine = (j: number): Pt[] | null => {
 				const rs = roundedRing(rings0, P.margin + hw + j * s, rz);
@@ -3888,7 +3893,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// back to the entry, facing in, ready to back out to the dock
 		if (ring) {
 			// a spot on the band near the entry to turn round on (the turning pad for the run on from here)
-			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R));
+			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
 			let Hp: Pt | null = null,
 				bd = Infinity;
 			for (const r of roundedRing(rings0, ringMid, rz))

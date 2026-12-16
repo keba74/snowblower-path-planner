@@ -272,18 +272,24 @@
 		runWorker.postMessage({ type: 'run', kind, key, areaOpts: ao, ...inp });
 		return null;
 	}
-	function runMode(f: LocalFrame, areas: AreaState[], mode: Mode): RunResult {
-		const [base, ao] = mode === 'best' ? (['lanes', optOk ? p.opt!.areaOpts : {}] as const) : ([mode, {}] as const);
-		return buildRun(
-			areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
-			S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
-			S.dock ? f.toXY(S.dock as LL) : null,
-			runIds,
-			{ ...opts(), mode: base },
-			{ radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid },
-			ao
-		);
+	/** what buildRun needs for a pattern, as plain data a worker can take */
+	function runArgs(f: LocalFrame, areas: AreaState[], mode: Mode) {
+		const [base, ao] = mode === 'best' ? (['lanes', optOk ? $state.snapshot(p.opt!.areaOpts) : {}] as const) : ([mode, {}] as const);
+		return {
+			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges] })),
+			paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
+			dock: S.dock ? f.toXY(S.dock as LL) : null,
+			runIds: [...runIds],
+			opts: { ...$state.snapshot(opts()), mode: base },
+			full: { radius: p.radius * FT, width: DEFAULTS.width, throwDist: p.throwDist * FT, machineLen: DEFAULTS.machineLen, machineWid: DEFAULTS.machineWid },
+			areaOpts: ao as Record<string, Partial<PlanOptions>>
+		};
 	}
+	// Plans are worked out in workers, so the page never freezes. A new change stops the old work.
+	let mainWorker: Worker | null = null,
+		cmpWorker: Worker | null = null,
+		planSeq = 0;
+	const newWorker = () => new Worker(new URL('../lib/opt.worker.ts', import.meta.url), { type: 'module' });
 	// ---------- the optimiser: tries the patterns and their options, area by area, in a worker ----------
 	/** what the optimiser's result depends on: the layout and the machine settings, not the pattern */
 	const optSig = $derived(optSigOf(S));
@@ -387,35 +393,74 @@
 	let cmpTimer: ReturnType<typeof setTimeout> | undefined;
 	function scheduleCompare(f: LocalFrame, areas: AreaState[], main: RunResult) {
 		clearTimeout(cmpTimer);
+		cmpWorker?.terminate();
+		cmpWorker = null;
 		const modes = optOk ? [...MODES, { k: 'best' as Mode, label: 'Best found (optimiser)' }] : MODES;
 		compare = modes.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : null }));
 		if (!main.steps.length) return (compare = []);
 		const todo = modes.filter((m) => m.k !== p.mode);
+		const seq = planSeq;
+		const w = (cmpWorker = newWorker());
 		const next = () => {
+			if (seq !== planSeq) return;
 			const m = todo.shift();
-			if (!m) return;
-			cmpTimer = setTimeout(() => {
-				let st: RunResult['stats'] | null = null;
-				if (m.k === 'best' || m.k === 'free') {
-					const b = heavyRun(m.k);
-					st = b && b.steps.length ? b.stats : null;
-					if (b) compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
-					return next();
-				}
-				try {
-					const r = runMode(f, areas, m.k);
-					st = r.steps.length ? r.stats : null;
-				} catch {
-					st = null;
-				}
+			if (!m) {
+				w.terminate();
+				if (cmpWorker === w) cmpWorker = null;
+				return;
+			}
+			if (m.k === 'best' || m.k === 'free') {
+				const b = heavyRun(m.k);
+				const st = b && b.steps.length ? b.stats : null;
+				if (b) compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
+				return next();
+			}
+			w.onmessage = (e) => {
+				if (seq !== planSeq) return;
+				const r = e.data.result as RunResult;
+				const st = r.steps.length ? r.stats : null;
 				compare = compare.map((c) => (c.k === m.k ? { ...c, s: st } : c));
 				next();
-			}, 60);
+			};
+			w.onerror = (e) => {
+				e.preventDefault();
+				// a worker that hit a problem can't go on: a fresh one for the rest
+				w.terminate();
+				compare = compare.map((c) => (c.k === m.k ? { ...c, s: null } : c));
+				if (seq === planSeq) scheduleRest(f, areas, todo, seq);
+			};
+			w.postMessage({ type: 'run', kind: m.k, key: '', ...runArgs(f, areas, m.k) });
 		};
 		next();
 	}
+	/** the comparisons still to do, in a fresh worker after one hit a problem */
+	function scheduleRest(f: LocalFrame, areas: AreaState[], todo: { k: Mode; label: string }[], seq: number) {
+		if (!todo.length || seq !== planSeq) return;
+		const m = todo.shift()!;
+		const w = (cmpWorker = newWorker());
+		w.onmessage = (e) => {
+			w.terminate();
+			if (seq !== planSeq) return;
+			const r = e.data.result as RunResult;
+			compare = compare.map((c) => (c.k === m.k ? { ...c, s: r.steps.length ? r.stats : null } : c));
+			scheduleRest(f, areas, todo, seq);
+		};
+		w.onerror = (e) => {
+			e.preventDefault();
+			w.terminate();
+			scheduleRest(f, areas, todo, seq);
+		};
+		if (m.k === 'best' || m.k === 'free') {
+			w.terminate();
+			return scheduleRest(f, areas, todo, seq);
+		}
+		w.postMessage({ type: 'run', kind: m.k, key: '', ...runArgs(f, areas, m.k) });
+	}
 	function replan() {
 		busy = false;
+		planSeq++;
+		cmpWorker?.terminate();
+		cmpWorker = null;
 		clearTimeout(cmpTimer);
 		compare = [];
 		stop();
@@ -452,13 +497,30 @@
 			}
 			return;
 		}
-		try {
-			r = runMode(f, areas, p.mode);
-		} catch (e) {
-			console.error(e);
-			error = `The planner hit a problem (${e instanceof Error ? e.message : String(e)}). Try moving a pathway end a little.`;
-			return clearPlan();
-		}
+		const seq = planSeq;
+		mainWorker?.terminate();
+		const w = (mainWorker = newWorker());
+		busy = true;
+		w.onmessage = (e) => {
+			w.terminate();
+			if (mainWorker === w) mainWorker = null;
+			if (seq !== planSeq) return;
+			busy = false;
+			showPlan(e.data.result as RunResult, f, areas);
+		};
+		w.onerror = (e) => {
+			e.preventDefault();
+			w.terminate();
+			if (mainWorker === w) mainWorker = null;
+			if (seq !== planSeq) return;
+			busy = false;
+			console.error(e.message);
+			error = `The planner hit a problem (${e.message || 'unknown'}). Try moving a pathway end a little.`;
+			clearPlan();
+		};
+		w.postMessage({ type: 'run', kind: p.mode, key: '', ...runArgs(f, areas, p.mode) });
+	}
+	function showPlan(r: RunResult, f: LocalFrame, areas: AreaState[]) {
 		result = r;
 		if (!r.steps.length) {
 			mv?.drawPlan(null, null, showCov, showThrow);
