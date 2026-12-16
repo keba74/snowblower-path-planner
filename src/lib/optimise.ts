@@ -120,7 +120,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			return pool.filter((t) => (t.r.cov.get(id) ?? 0) >= floor).reduce((x, y) => (y.r.score < x.r.score ? y : x));
 		};
 		// 1. every pattern, as it picks things itself
-		for (const mode of ['lanes', 'trident', 'corners', 'zones', 'twostep', 'curves', 'spin'] as const) yield* tryOne({ mode });
+		for (const mode of ['ring', 'lanes', 'trident', 'corners', 'zones', 'twostep', 'curves', 'spin'] as const) yield* tryOne({ mode });
 		// 2. the pattern-specific switches on the best two patterns
 		const floor0 = Math.max(...tried.map((t) => t.r.cov.get(id) ?? 0)) - 0.01;
 		const top = [...new Set(tried.filter((t) => (t.r.cov.get(id) ?? 0) >= floor0 - 0.02).sort((a, b) => a.r.score - b.r.score).map((t) => t.o.mode))].slice(0, 3);

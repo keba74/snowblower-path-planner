@@ -368,6 +368,7 @@
 		{ k: 'twostep', label: 'Two-step' },
 		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'trident', label: 'Trident turns (experiment)' },
+		{ k: 'ring', label: 'Edge ring first' },
 		{ k: 'free', label: 'Learned planner (experiment)' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
@@ -1034,6 +1035,9 @@
 			</button>
 			<button role="radio" aria-checked={p.mode === 'corners'} class:on={p.mode === 'corners'} onclick={() => setParam('mode', 'corners')}>
 				<b>Fewest spin zones</b><span>Splits each area into near-rectangles with the lanes along their long side, and a spin corridor across each end, carved forward only from a spin zone at each corner. Green: making room first. Red: the lanes between the corridors.</span>
+			</button>
+			<button role="radio" aria-checked={p.mode === 'ring'} class:on={p.mode === 'ring'} onclick={() => setParam('mode', 'ring')}>
+				<b>Edge ring first</b><span>The fewest turn spots: first a band of laps round the edge, plowed forwards all the way and wide enough to spin anywhere in it. Then straight lanes from edge to edge, turning 90° in the band at each end, so it never backs out of a lane. Where the band doesn't fit (a small area), that area uses the best other pattern.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'trident'} class:on={p.mode === 'trident'} onclick={() => setParam('mode', 'trident')}>
 				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>

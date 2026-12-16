@@ -14,7 +14,7 @@ import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStr
 import { splitParts, laneSegs, growPart, corridorPlan, type CorridorPlan } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring';
 
 export interface Area {
 	outer: Pt[];
@@ -51,6 +51,9 @@ export interface PlanOptions {
 	zoneAccess?: 'lane' | 'own';
 	/** Laps round the edges at the end, inside to outside, the last one along the edge (0 to 3). */
 	edgeLaps?: number;
+	/** Edge ring first (Keith's fewest turn spots): a band of laps round the edge wide enough to spin in
+	 *  anywhere, then lanes edge to edge with 90° turns in the band (built on the ideal's runner) */
+	ringFirst?: boolean;
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
@@ -947,6 +950,29 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		);
 		return r2;
 	}
+	if (opts.mode === 'ring' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
+		// edge ring first: the lane direction that turns only on cleared ground, then the cheapest. Where
+		// the ring doesn't fit well enough (a small or narrow area), the best of the other patterns.
+		const P0: PlanOptions = { ...DEFAULTS, ...opts };
+		const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
+		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
+		// clears about as much as the best, then fewest spins on snow, then least driving
+		const pick = (rs: PlanResult[]) => {
+			const covMax = Math.max(...rs.map((r) => r.stats.coverage));
+			const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.03);
+			const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
+			return ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+		};
+		const rs = [planOne(area, entry, opts, dock), planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((r): r is PlanResult => !('error' in r));
+		const best = rs.length ? pick(rs) : null;
+		// the band pays on wide areas; on narrow ones another pattern may cost less, so the cheaper wins
+		const others = (['trident', 'lanes'] as const).map((m) => plan(area, entry, { ...opts, mode: m }, dock)).filter((r): r is PlanResult => !('error' in r));
+		const all = [...(best ? [best] : []), ...others];
+		if (!all.length) return planOne(area, entry, opts, dock);
+		const b = pick(all);
+		if (b !== best) b.warnings.unshift(`The edge ring costs more here (or doesn't fit), so this area uses ${others.indexOf(b) === 0 ? 'Trident turns' : 'Straight lanes'} instead.`);
+		return b;
+	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// the ideal reference keeps whichever is cheapest: split into parts, or one direction either way
 		const P0: PlanOptions = { ...DEFAULTS, ...opts };
@@ -989,7 +1015,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** Two-step: spin zones first, then lanes in the order that drives least over cleared ground */
 	const twoStep = P.mode === 'twostep';
 	/** Ideal reference: plain back-and-forth lanes, turning 90° anywhere as if it never got stuck */
-	const ideal = P.mode === 'ideal';
+	// Edge ring first runs on the ideal's runner, but with the real rules
+	const ringMode = P.mode === 'ring' || !!P.ringFirst;
+	const ideal = P.mode === 'ideal' || ringMode;
 	const turnFirst = P.turnFirst !== false && !ideal;
 	const STUB = 'Lane end behind spin zone';
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
@@ -3081,7 +3109,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** back to the dock: forwards to it, turn round there and back in (how the Yarbo docks) */
 	function dockIn() {
 		if (!dock) return;
-		if (!turnFirst || len(sub(entry, dock)) < 1.2) {
+		if (endsAtHub && ringMode) return;
+		if ((!turnFirst && !ringMode) || len(sub(entry, dock)) < 1.2) {
 			move('reverse', [entry, dock], 'Back up to the dock');
 			return;
 		}
@@ -3536,9 +3565,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			return cnt ? sum / cnt : 0;
 		};
+		const ring = ringMode && !redo;
+		// the band: enough laps that a full spin fits in it, its middle the spin spot at each lane end
+		const K = ring ? Math.max(2, Math.ceil((2 * halfFoot + 0.15) / s)) : 0,
+			ringMid = P.margin + (K * s) / 2;
 		if (!redo) {
 			// like Yarbo's Parallel pattern: split into parts, each back and forth in its own direction
-			const Q = inset(rings0, M);
+			// (edge ring first: the lanes start with the middle of the tracks on the band's middle line)
+			const Q = ring ? inset(rings0, ringMid + BACK) : inset(rings0, M);
 			const parts = P.laneDir !== undefined ? [{ rings: Q, th: P.laneDir }] : splitParts(Q, s, hw, 2 * QUARTER + s);
 			parts.forEach((pt, pi) => {
 				const R = parts.length > 1 ? growPart(pt.rings, 0.15, Q) : pt.rings;
@@ -3629,7 +3663,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const turn = (to: number) => {
 			if (Math.abs(wrap(to - h)) < 1e-3) return;
 			const c = mid();
-			raw.push({ kind: 'pivot', pts: [], at: c, heading: to, label: 'Spin 90° (ideal: allowed anywhere)', free: true, centred: true });
+			raw.push({ kind: 'pivot', pts: [], at: c, heading: to, label: ringMode ? 'Spin 90°' : 'Spin 90° (ideal: allowed anywhere)', free: !ringMode, centred: true });
 			h = to;
 			p = add(c, mul(dir(to), BACK));
 		};
@@ -3653,6 +3687,119 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			turn(hT);
 		};
+		// edge ring first: lap after lap inward from the edge, each closing its loop and curving gently
+		// in onto the next, plowing forwards all the way (no spins until the band is done)
+		// edge ring first: real moves, checked like every other pattern (spins only on cleared ground)
+		const sync = () => {
+			syncPose();
+			p = pose.p;
+			h = pose.h;
+		};
+		const plowR = (pts: Pt[], label: string, zone = false) => {
+			const n0 = raw.length;
+			const r = plowFresh(pts, label, false, false, true);
+			if (zone) for (let i = n0; i < raw.length; i++) if (raw[i].kind === 'plow') raw[i].zone = true;
+			sync();
+			return r;
+		};
+		const moveR = (T: Pt, hT: number) => {
+			sync();
+			if (len(sub(T, p)) < 0.03 && Math.abs(wrap(hT - h)) < 0.02) return;
+			const nv = navPlan(T, hT, 25);
+			if (nv) {
+				apply(nv.steps);
+				sync();
+			} else goTo(T, hT);
+		};
+		if (ring) {
+			sync();
+			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R));
+			// lap j's line, corners rounded both ways so no lap turns sharply on fresh snow
+			const lapLine = (j: number): Pt[] | null => {
+				const rs = roundedRing(rings0, P.margin + hw + j * s, rz);
+				let best: Pt[] | null = null;
+				for (const r0 of rs) {
+					const rr = inset(inset([r0], -rz), rz);
+					const r = rr.length === 1 && rr[0].length >= 3 ? rr[0] : r0;
+					if (r.length >= 3 && (!best || Math.abs(ringsArea([r])) > Math.abs(ringsArea([best])))) best = r;
+				}
+				return best;
+			};
+			// nearest point on a closed line, and the line started there going one way or the other
+			const near = (r: Pt[], q: Pt) => {
+				let bi = 0,
+					bd = Infinity,
+					bp: Pt = r[0];
+				for (let i = 0; i < r.length; i++) {
+					const a = r[i],
+						e = sub(r[(i + 1) % r.length], a),
+						L2 = e[0] * e[0] + e[1] * e[1] || 1e-12,
+						w = sub(q, a),
+						t = Math.max(0, Math.min(1, (w[0] * e[0] + w[1] * e[1]) / L2)),
+						x = add(a, mul(e, t)),
+						d = len(sub(q, x));
+					if (d < bd) {
+						bd = d;
+						bi = i;
+						bp = x;
+					}
+				}
+				return { i: bi, p: bp, d: bd };
+			};
+			const loopFrom = (r: Pt[], q: Pt, fwd: boolean): Pt[] => {
+				const { i, p: x } = near(r, q);
+				const o = fwd ? [...r.slice(i + 1), ...r.slice(0, i + 1)] : [...r.slice(0, i + 1).reverse(), ...r.slice(i + 1).reverse()];
+				return [x, ...o, x];
+			};
+			// in from the entry: straight, then a curve onto the innermost lap, plowing all the way
+			const lines = Array.from({ length: K }, (_, j) => lapLine(j));
+			let jStart = K - 1;
+			while (jStart > 0 && !lines[jStart]) jStart--;
+			let fwd = true;
+			{
+				const r = lines[jStart];
+				let best: { pts: Pt[]; c: number; fwd: boolean } | null = null;
+				if (r)
+					for (const sg of [1, -1])
+						for (let t = 0; t <= 4; t += 0.1) {
+							const S = add(p, mul(dir(h), t)),
+								ap = arc(S, h, (sg * Math.PI) / 2, rz),
+								E = ap[ap.length - 1];
+							if (!ap.every((q) => inside(q, A))) continue;
+							const nr = near(r, E);
+							const k2 = nr.i,
+								tang = angOf(sub(r[(k2 + 1) % r.length], r[k2])),
+								hE = h + (sg * Math.PI) / 2,
+								f = Math.abs(wrap(tang - hE)) < Math.PI / 2;
+							const c = nr.d * 4 + t + Math.abs(wrap(f ? tang - hE : tang + Math.PI - hE));
+							if (!best || c < best.c) best = { pts: t > 0.05 ? [p, ...ap] : ap, c, fwd: f };
+						}
+				if (best && best.c < 4) {
+					plowR(best.pts, 'Edge ring: in from the entry', true);
+					fwd = best.fwd;
+				}
+			}
+			// then lap after lap outwards to the edge, each closing its loop and stepping out gently
+			for (let j = jStart; j >= 0; j--) {
+				const r = lines[j];
+				if (!r) continue;
+				const loop = loopFrom(r, p, fwd);
+				if (len(sub(loop[0], p)) > 1.5) moveR(loop[0], angOf(sub(loop[1], loop[0])));
+				else if (len(sub(loop[0], p)) > 0.05) plowR([p, loop[0]], 'Edge ring: out to the next lap', true);
+				plowR(loop, `Edge ring lap ${jStart - j + 1} of ${jStart + 1}`, true);
+				// a little way on along the lap just made, so the step out to the next is gentle
+				if (j > 0) {
+					const ws: Pt[] = [p];
+					let L = 0;
+					for (let i = 1; i < loop.length && L < 1.5; i++) {
+						L += len(sub(loop[i], ws[ws.length - 1]));
+						ws.push(loop[i]);
+					}
+					move('transit', ws, 'Edge ring: along the lap just made');
+					sync();
+				}
+			}
+		}
 		const quarter = (a: number, b: number) => Math.round(Math.abs(wrap(b - a)) / (Math.PI / 2) - 1e-6);
 		const left0 = segs.slice();
 		let k = 0,
@@ -3661,8 +3808,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// finish the part it is in before starting another
 			const pool = left0.some((x) => x.part === curPart) ? left0.filter((x) => x.part === curPart) : left0;
 			const top = Math.max(...pool.map((x) => x.d));
-			const cand = pool.filter((x) => x.d >= top - 2.5);
+			const cand = ring ? pool : pool.filter((x) => x.d >= top - 2.5);
 			let best: { sg: Seg; rev: boolean; c: number } | null = null;
+			const opts: { sg: Seg; rev: boolean; c: number }[] = [];
 			for (const sg of cand)
 				for (const rev of [false, true]) {
 					const a = rev ? sg.b : sg.a,
@@ -3676,18 +3824,51 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						c = D * (lineIn(p, a) ? 1 : 1.6) + (quarter(h, hm) + quarter(hm, hs)) * QUARTER;
 					}
 					if (!best || c < best.c) best = { sg, rev, c };
+					opts.push({ sg, rev, c });
 				}
+			// edge ring first: the cheapest lane it can really get onto (spinning only on cleared ground)
+			let nvPick: { steps: Step[] } | null = null;
+			if (ring) {
+				sync();
+				opts.sort((x, y) => x.c - y.c);
+				for (const o of opts.slice(0, 16)) {
+					const a = o.rev ? o.sg.b : o.sg.a,
+						b = o.rev ? o.sg.a : o.sg.b;
+					const nv = len(sub(a, p)) < 0.03 && Math.abs(wrap(angOf(sub(b, a)) - h)) < 0.02 ? { steps: [] } : navPlan(a, angOf(sub(b, a)), 25);
+					if (nv) {
+						best = o;
+						nvPick = nv;
+						break;
+					}
+				}
+			}
 			const { sg, rev } = best!;
 			left0.splice(left0.indexOf(sg), 1);
 			curPart = sg.part;
 			const a = rev ? sg.b : sg.a,
 				b = rev ? sg.a : sg.b;
-			goTo(a, angOf(sub(b, a)));
-			raw.push({ kind: 'plow', pts: [a, b], label: redo ? `Second pass: lane ${++k}` : `Lane ${++k}`, second: !!redo });
-			p = b;
+			if (nvPick) {
+				apply(nvPick.steps);
+				sync();
+			} else goTo(a, angOf(sub(b, a)));
+			// edge ring first: on into the band until the middle of the tracks is on its middle line
+			let bb = b;
+			if (ring) {
+				const u = dir(angOf(sub(b, a)));
+				for (let e = 0.05; e <= 2 * BACK + 1e-9; e += 0.05) {
+					const q = add(b, mul(u, e));
+					if (!inside(q, A) || edgeDist(q) < P.margin) break;
+					bb = q;
+				}
+			}
+			if (ring) plowR([a, bb], `Lane ${++k}`);
+			else {
+				raw.push({ kind: 'plow', pts: [a, bb], label: redo ? `Second pass: lane ${++k}` : `Lane ${++k}`, second: !!redo });
+				p = bb;
+			}
 		}
 		// edge laps, inside to outside, the last one along the edge, turning sharply at the corners
-		for (let j = redo ? 0 : nLaps; j >= 1; j--) {
+		for (let j = redo || ringMode ? 0 : nLaps; j >= 1; j--) {
 			const rings = roundedRing(rings0, P.margin + hw + (j - 1) * s, 0.02);
 			for (const r of rings) {
 				if (r.length < 3) continue;
@@ -3705,7 +3886,36 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 		}
 		// back to the entry, facing in, ready to back out to the dock
-		goTo(entry, h0);
+		if (ring) {
+			// a spot on the band near the entry to turn round on (the turning pad for the run on from here)
+			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R));
+			let Hp: Pt | null = null,
+				bd = Infinity;
+			for (const r of roundedRing(rings0, ringMid, rz))
+				for (let i = 0; i < r.length; i++) {
+					const a = r[i],
+						e = sub(r[(i + 1) % r.length], a),
+						L = len(e);
+					for (let t = 0; t < L; t += 0.3) {
+						const q = add(a, mul(e, t / (L || 1))),
+							d = len(sub(q, entry));
+						if (d < bd && spinIn(q)) {
+							bd = d;
+							Hp = q;
+						}
+					}
+				}
+			if (Hp) {
+				moveR(Hp, angOf(sub(entry, Hp)));
+				hub = Hp;
+				hubD = 0;
+				if (P.stayAtHub) endsAtHub = true;
+				else if (len(sub(entry, Hp)) > 0.05) {
+					move('transit', [Hp, entry], 'Drive out to the entry');
+					sync();
+				}
+			} else moveR(entry, h0);
+		} else goTo(entry, h0);
 	}
 
 	/** across position of each trident lane, for going on to the one beside it */
@@ -4922,7 +5132,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 	}
 	if (!ideal) runLaps();
-	goHome();
+	if (!ringMode) goHome();
 	dockIn();
 	flush();
 	simulate(0);
@@ -4955,7 +5165,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		return ks;
 	};
 	const minRedo = 0.25 / (G.cell * G.cell); // a quarter square metre of snow, at the original depth
-	for (let round = 0; ideal && round < 3; round++) {
+	for (let round = 0; ideal && !ringMode && round < 3; round++) {
 		// ideal reference: plow again any lane with snow thrown back onto it
 		const lanes = seq.filter((st) => st.kind === 'plow' && st.pts.length === 2);
 		const redo = lanes.filter((st) => swept(st).reduce((s0, k) => s0 + snow[k], 0) >= minRedo);
@@ -5002,7 +5212,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
-	if (ideal) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
+	if (ideal && !ringMode) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
 	else if (badSpin) warnings.push(`${badSpin} spins happen where the ground isn't fully cleared yet (red circles).`);
 
 	const plowN = seq.filter((x) => x.kind === 'plow').length;
