@@ -54,6 +54,8 @@ export interface PlanOptions {
 	/** Edge ring first (Keith's fewest turn spots): a band of laps round the edge wide enough to spin in
 	 *  anywhere, then lanes edge to edge with 90° turns in the band (built on the ideal's runner) */
 	ringFirst?: boolean;
+	/** internal: edge ring first with the old order (nearest lane next from the start), to compare */
+	ringNear?: boolean;
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
@@ -963,7 +965,10 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
 			return ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
 		};
-		const rs = [planOne(area, entry, opts, dock), planOne(area, entry, { ...opts, laneDir: a }, dock), planOne(area, entry, { ...opts, laneDir: a + Math.PI / 2 }, dock)].filter((r): r is PlanResult => !('error' in r));
+		// each lane direction, sweeping from the far end back to the entry or nearest lane first
+		const rs = [undefined, a, a + Math.PI / 2]
+			.flatMap((d) => [false, true].map((near) => planOne(area, entry, { ...opts, laneDir: d, ringNear: near }, dock)))
+			.filter((r): r is PlanResult => !('error' in r));
 		const best = rs.length ? pick(rs) : null;
 		// the band pays on wide areas; on narrow ones another pattern may cost less, so the cheaper wins
 		// (Trident turns is slow, so only where neither the ring nor lanes do the job cleanly)
@@ -3813,7 +3818,29 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// finish the part it is in before starting another
 			const pool = left0.some((x) => x.part === curPart) ? left0.filter((x) => x.part === curPart) : left0;
 			const top = Math.max(...pool.map((x) => x.d));
-			const cand = ring ? pool : pool.filter((x) => x.d >= top - 2.5);
+			let cand = ring ? pool : pool.filter((x) => x.d >= top - 2.5);
+			// edge ring first (Keith): a new part starts with its outside lane furthest from the entry and
+			// sweeps back towards it, and the part reaching furthest from the entry goes first, so it
+			// finishes near the dock instead of crossing back at the end
+			if (ring && !P.ringNear && !left0.some((x) => x.part === curPart)) {
+				const mid = (x: Seg) => mul(add(x.a, x.b), 0.5),
+					far = (x: Seg) => len(sub(mid(x), entry));
+				let pi = left0[0].part,
+					fm = -1;
+				for (const x of left0)
+					if (far(x) > fm) {
+						fm = far(x);
+						pi = x.part;
+					}
+				const inPart = left0.filter((x) => x.part === pi),
+					nn = left(dir(angOf(sub(inPart[0].b, inPart[0].a)))),
+					cr = (x: Seg) => dot2(mid(x), nn),
+					lo = Math.min(...inPart.map(cr)),
+					hi = Math.max(...inPart.map(cr)),
+					ends = [inPart.filter((x) => cr(x) < lo + 0.3), inPart.filter((x) => cr(x) > hi - 0.3)],
+					meanFar = (g: Seg[]) => g.reduce((t, x) => t + far(x), 0) / Math.max(1, g.length);
+				cand = meanFar(ends[0]) >= meanFar(ends[1]) ? ends[0] : ends[1];
+			}
 			let best: { sg: Seg; rev: boolean; c: number } | null = null;
 			const opts: { sg: Seg; rev: boolean; c: number }[] = [];
 			for (const sg of cand)
