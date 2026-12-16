@@ -3910,6 +3910,45 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			}
 		}
+		// the corners outside the rounded band (Keith): straight in to the edge from the band, plowing,
+		// and back out along its own track
+		const pokes: { S: Pt; E: Pt }[] = [];
+		for (const ring0 of ring ? rings0 : []) {
+			const n = ring0.length;
+			for (let i = 0; i < n; i++) {
+				const V = ring0[i],
+					a = sub(ring0[(i - 1 + n) % n], V),
+					b = sub(ring0[(i + 1) % n], V),
+					ua = mul(a, 1 / (len(a) || 1)),
+					ub = mul(b, 1 / (len(b) || 1)),
+					th = Math.acos(Math.max(-1, Math.min(1, dot2(ua, ub))));
+				if (th > (150 * Math.PI) / 180 || th < 0.2) continue;
+				let u = add(ua, ub);
+				u = mul(u, 1 / (len(u) || 1));
+				const E = add(V, mul(u, (P.margin + hw) / Math.sin(th / 2)));
+				// it must be an outside corner (the bisector points into the area)
+				if (!inside(E, A)) continue;
+				const S = add(V, mul(u, (ringMid + hw) / Math.sin(th / 2) + BACK));
+				if (!inside(S, A) || len(sub(S, E)) < 0.3) continue;
+				pokes.push({ S, E });
+			}
+		}
+		const doPoke = (q: { S: Pt; E: Pt }, maxCost: number) => {
+			const { S, E } = q;
+			const fr = freshRange([S, E]);
+			if (!fr || fr[1] - fr[0] < 0.2) return true;
+			sync();
+			const nv = navPlan(S, angOf(sub(E, S)), 25);
+			if (!nv || nv.cost > maxCost) return false;
+			apply(nv.steps);
+			sync();
+			const pl = plowR([S, E], 'Into the corner');
+			if (pl) {
+				move('reverse', slice([S, E], 0, pl.d1).reverse(), 'Back out of the corner along its own track');
+				sync();
+			}
+			return true;
+		};
 		const quarter = (a: number, b: number) => Math.round(Math.abs(wrap(b - a)) / (Math.PI / 2) - 1e-6);
 		if (ring) for (const g of segs) ringSegsOut.push([g.a, g.b]);
 		const left0 = segs.slice();
@@ -3974,16 +4013,42 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							break;
 						}
 					}
-				for (const o of [...given, ...opts.slice(0, 16), ...opts.slice(16)]) {
+				// Keith's firm rule: never drive over cleared ground where it could be plowing; so of the
+				// nearest lanes, take the one it really gets onto with the least driving (not the straight-line
+				// guess), and only look further when none of those can be reached
+				const tryNv = (o: (typeof opts)[number]) => {
 					const a = o.rev ? o.sg.b : o.sg.a,
 						b = o.rev ? o.sg.a : o.sg.b;
-					const nv = len(sub(a, p)) < 0.03 && Math.abs(wrap(angOf(sub(b, a)) - h)) < 0.02 ? { steps: [] } : navPlan(a, angOf(sub(b, a)), 25);
+					return len(sub(a, p)) < 0.03 && Math.abs(wrap(angOf(sub(b, a)) - h)) < 0.02 ? { steps: [], cost: 0 } : navPlan(a, angOf(sub(b, a)), 25);
+				};
+				for (const o of given) {
+					const nv = tryNv(o);
 					if (nv) {
 						best = o;
 						nvPick = nv;
-						break;
 					}
 				}
+				if (!nvPick) {
+					const NEAR = 8;
+					let bc = Infinity;
+					for (const o of opts.slice(0, NEAR)) {
+						const nv = tryNv(o);
+						if (nv && nv.cost < bc) {
+							bc = nv.cost;
+							best = o;
+							nvPick = nv;
+						}
+					}
+				}
+				if (!nvPick)
+					for (const o of opts.slice(8)) {
+						const nv = tryNv(o);
+						if (nv) {
+							best = o;
+							nvPick = nv;
+							break;
+						}
+					}
 			}
 			// nothing it can get onto with spins on cleared ground only (a stuck spot in the way): those
 			// lanes are left out rather than turned onto on snow
@@ -4011,8 +4076,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					bb = q;
 				}
 			}
-			if (ring) plowR([a, bb], `Lane ${++k}`);
-			else {
+			if (ring) {
+				plowR([a, bb], `Lane ${++k}`);
+				// a corner right beside where the lane ended: plow it now, not on a long drive back later
+				for (let i = pokes.length - 1; i >= 0; i--)
+					if (len(sub(pokes[i].S, p)) < 4 && doPoke(pokes[i], 6)) pokes.splice(i, 1);
+			} else {
 				raw.push({ kind: 'plow', pts: [a, bb], label: redo ? `Second pass: lane ${++k}` : `Lane ${++k}`, second: !!redo });
 				p = bb;
 			}
@@ -4040,45 +4109,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// the corners outside the rounded band (Keith): straight in to the edges from the band, plowing,
 			// and back out along its own track, nearest first, on the way back towards the entry
 			{
-				const pokes: { S: Pt; E: Pt }[] = [];
-				for (const ring0 of rings0) {
-					const n = ring0.length;
-					for (let i = 0; i < n; i++) {
-						const V = ring0[i],
-							a = sub(ring0[(i - 1 + n) % n], V),
-							b = sub(ring0[(i + 1) % n], V),
-							ua = mul(a, 1 / (len(a) || 1)),
-							ub = mul(b, 1 / (len(b) || 1)),
-							th = Math.acos(Math.max(-1, Math.min(1, dot2(ua, ub))));
-						if (th > (150 * Math.PI) / 180 || th < 0.2) continue;
-						let u = add(ua, ub);
-						u = mul(u, 1 / (len(u) || 1));
-						const E = add(V, mul(u, (P.margin + hw) / Math.sin(th / 2)));
-						// it must be an outside corner (the bisector points into the area)
-						if (!inside(E, A)) continue;
-						const S = add(V, mul(u, (ringMid + hw) / Math.sin(th / 2) + BACK));
-						if (!inside(S, A) || len(sub(S, E)) < 0.3) continue;
-						pokes.push({ S, E });
-					}
-				}
 				while (pokes.length) {
 					sync();
 					let bi = 0;
 					pokes.forEach((q, i) => {
 						if (len(sub(q.S, p)) + 0.5 * len(sub(q.S, entry)) < len(sub(pokes[bi].S, p)) + 0.5 * len(sub(pokes[bi].S, entry))) bi = i;
 					});
-					const { S, E } = pokes.splice(bi, 1)[0];
-					const fr = freshRange([S, E]);
-					if (!fr || fr[1] - fr[0] < 0.2) continue;
-					const nv = navPlan(S, angOf(sub(E, S)), 25);
-					if (!nv) continue;
-					apply(nv.steps);
-					sync();
-					const pl = plowR([S, E], 'Into the corner');
-					if (pl) {
-						move('reverse', slice([S, E], 0, pl.d1).reverse(), 'Back out of the corner along its own track');
-						sync();
-					}
+					doPoke(pokes.splice(bi, 1)[0], Infinity);
 				}
 			}
 			// a spot on the band near the entry to turn round on (the turning pad for the run on from here)
