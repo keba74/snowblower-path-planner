@@ -2068,6 +2068,57 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const onPad = hubD >= 0 && len(sub(at, hub)) < 0.05;
 		raw.push({ kind: 'pivot', pts: [], at, heading, label: onPad ? 'Spin on the turning pad' : label, hub: onPad });
 	};
+	let inTrial = 0;
+	/** On the way back along a cleared track: ease over a lane width, plow the snow beside it and ease
+	 *  back onto the track at its end, if there is enough snow there to be worth it. */
+	function plowBesideBack(back: Pt[], name: string, within: (q: Pt) => boolean = () => true): boolean {
+		// not while only trying a route out: the plow would mark the snow as gone
+		if (inTrial) return false;
+		const L = polyLen(back);
+		let bestLine: Pt[] | null = null,
+			bestF = 0;
+		// the lane right beside first; if that is already clear, the next one over (a wider easing)
+		for (const k of [1, 2, 3]) {
+			const E2 = 1.2 + 1.4 * k;
+			if (L < 2 * E2 + 1.5) break;
+			for (const sg of [1, -1]) {
+				const off = (d: number) => {
+					const q = pointAt(back, d);
+					return add(q.p, mul(left(dir(q.h)), sg * k * s));
+				};
+				const mid: Pt[] = [];
+				let ok = true;
+				for (let d = E2; d <= L - E2 + 1e-9; d += 0.5) {
+					const q = off(Math.min(d, L - E2));
+					if (!within(q)) {
+						ok = false;
+						break;
+					}
+					if (!inside(q, A) || edgeDist(q) < P.margin + hw - 0.02) {
+						ok = false;
+						break;
+					}
+					mid.push(q);
+				}
+				if (!ok || mid.length < 2) continue;
+				const fr = freshRange(mid);
+				const f = fr ? fr[1] - fr[0] : 0;
+				if (f > bestF + 0.5 && f >= Math.max(1.5, 0.4 * (L - 2 * E2))) {
+					bestF = f;
+					// on and off its own track a little way from each end, so it leaves heading the same way
+					bestLine = [back[0], pointAt(back, 0.6).p, ...mid, pointAt(back, L - 0.6).p, back[back.length - 1]];
+				}
+			}
+			if (bestLine) break;
+		}
+		if (!bestLine || !freshRange(bestLine)) return false;
+		// the blower runs the whole way: forwards, it is always plowing
+		raw.push({ kind: 'plow', pts: bestLine, label: name ? `Lane beside ${name.toLowerCase()}, plowed on the way back` : 'Plow the snow beside the way, instead of driving on cleared ground' });
+		stampE(bestLine);
+		lastPlow = null;
+		syncPose();
+		return true;
+	}
 	/** Back along node nd from distance `from` to `to`. Keith's rule: where it can spin near `from` and
 	 *  again at `to`, it turns round and drives there forwards instead of backing all the way. */
 	function backAlong(nd: PNode, from: number, to: number) {
@@ -2080,7 +2131,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						if (from - d > 0.05) move('reverse', slice(nd.pts, from, d), label);
 						const back = slice(nd.pts, d, to);
 						pivot(back[0], angOf(sub(back[1], back[0])), 'Turn round where there is room');
-						move('transit', back, `Drive back along ${nd.label.toLowerCase()}, forwards`);
+						// Keith: never drive forwards over cleared ground when it could be plowing; so where
+						// there is snow beside its own track, it eases over and plows that on the way back
+						if (!plowBesideBack(back, nd.label)) move('transit', back, `Drive back along ${nd.label.toLowerCase()}, forwards`);
 						pivot(At.p, At.h, 'Spin on cleared ground');
 						return;
 					}
@@ -2731,7 +2784,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const n0 = raw.length,
 			cn = curNode,
 			cd = curD;
+		inTrial++;
 		goTo(T, d);
+		inTrial--;
 		const st = raw.splice(n0);
 		navVer++;
 		curNode = cn;
@@ -2739,7 +2794,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		return { steps: st, cost: costOf(st, pose.h) };
 	}
 	function apply(list: Step[]) {
-		for (const st of list) if (st.kind !== 'pivot' ? polyLen(st.pts) > 0.01 : true) raw.push(st);
+		for (const st of list) {
+			if (st.kind === 'pivot' ? false : polyLen(st.pts) <= 0.01) continue;
+			// Keith: never drive forwards over cleared ground when it could be plowing. A long straight
+			// drive with snow a lane or two to the side plows that instead, easing over and back.
+			if (st.kind === 'transit' && (turnFirst || ringMode) && !trident) {
+				const L = polyLen(st.pts);
+				if (L >= 6 && len(sub(st.pts[st.pts.length - 1], st.pts[0])) > 0.98 * L) {
+					syncPose();
+					if (len(sub(pose.p, st.pts[0])) < 0.05 && Math.abs(wrap(pose.h - angOf(sub(st.pts[1], st.pts[0])))) < 0.05 && plowBesideBack(st.pts, '')) continue;
+				}
+			}
+			raw.push(st);
+		}
 		if (list.length) lastPlow = null;
 		syncPose();
 	}
