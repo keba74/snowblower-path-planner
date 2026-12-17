@@ -1,0 +1,35 @@
+{
+ "sig": "d06fc7485147583c",
+ "updated": "2026-12-16T20:26:02.238Z",
+ "minutes": 7.2,
+ "note": "Free search found a better route for Area 1",
+ "areas": {
+  "Area 2": "Two-step, lanes at 65°, its own drive out to each zone",
+  "Area 1": "Free search, searched 4 routes wide"
+ },
+ "opt": {
+  "sig": "d06fc7485147583c",
+  "areaOpts": {
+   "7i3mifo": {
+    "mode": "twostep",
+    "zoneAccess": "own",
+    "laneDir": 1.1344640137963142
+   },
+   "qp3uiw0": {
+    "mode": "free",
+    "freeTries": 1,
+    "beam": 4,
+    "strip": 0,
+    "seed": 0
+   }
+  },
+  "effort": 1828.1198187165194,
+  "over": 1024.7490980515358,
+  "coverage": 0.9811705778684722,
+  "start": {
+   "effort": 1881.9427298281892,
+   "over": 1041.5384468222423,
+   "coverage": 0.9854373434746312
+  }
+ }
+}
