@@ -2072,8 +2072,19 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** On the way back along a cleared track: ease over a lane width, plow the snow beside it and ease
 	 *  back onto the track at its end, if there is enough snow there to be worth it. */
 	function plowBesideBack(back: Pt[], name: string, within: (q: Pt) => boolean = () => true): boolean {
+		const bestLine = besideLine(back, within);
+		if (!bestLine) return false;
+		// the blower runs the whole way: forwards, it is always plowing
+		raw.push({ kind: 'plow', pts: bestLine, label: name ? `Lane beside ${name.toLowerCase()}, plowed on the way back` : 'Plow the snow beside the way, instead of driving on cleared ground' });
+		stampE(bestLine);
+		lastPlow = null;
+		syncPose();
+		return true;
+	}
+	/** The line for plowBesideBack, or null where there isn't enough snow beside the track. */
+	function besideLine(back: Pt[], within: (q: Pt) => boolean = () => true): Pt[] | null {
 		// not while only trying a route out: the plow would mark the snow as gone
-		if (inTrial) return false;
+		if (inTrial) return null;
 		const L = polyLen(back);
 		let bestLine: Pt[] | null = null,
 			bestF = 0;
@@ -2111,13 +2122,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			if (bestLine) break;
 		}
-		if (!bestLine || !freshRange(bestLine)) return false;
-		// the blower runs the whole way: forwards, it is always plowing
-		raw.push({ kind: 'plow', pts: bestLine, label: name ? `Lane beside ${name.toLowerCase()}, plowed on the way back` : 'Plow the snow beside the way, instead of driving on cleared ground' });
-		stampE(bestLine);
-		lastPlow = null;
-		syncPose();
-		return true;
+		if (!bestLine || !freshRange(bestLine)) return null;
+		return bestLine;
 	}
 	/** Back along node nd from distance `from` to `to`. Keith's rule: where it can spin near `from` and
 	 *  again at `to`, it turns round and drives there forwards instead of backing all the way. */
@@ -2134,6 +2140,26 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						// Keith: never drive forwards over cleared ground when it could be plowing; so where
 						// there is snow beside its own track, it eases over and plows that on the way back
 						if (!plowBesideBack(back, nd.label)) move('transit', back, `Drive back along ${nd.label.toLowerCase()}, forwards`);
+						pivot(At.p, At.h, 'Spin on cleared ground');
+						return;
+					}
+		}
+		// Keith: back up only until there is room to turn round; from there it turns and plows the snow
+		// beside its track on the way, rather than backing the rest of the way over cleared ground
+		if (turnFirst && from - to > 5) {
+			const At = pointAt(nd.pts, to);
+			if (spinIn(At.p))
+				for (let d = from; d >= to + 4; d -= 0.1)
+					if (spinIn(pointAt(nd.pts, d).p)) {
+						const back = slice(nd.pts, d, to),
+							line = besideLine(back);
+						if (!line) break;
+						if (from - d > 0.05) move('reverse', slice(nd.pts, from, d), label);
+						pivot(back[0], angOf(sub(back[1], back[0])), 'Turn round where there is room');
+						raw.push({ kind: 'plow', pts: line, label: `Lane beside ${nd.label.toLowerCase()}, plowed on the way back` });
+						stampE(line);
+						lastPlow = null;
+						syncPose();
 						pivot(At.p, At.h, 'Spin on cleared ground');
 						return;
 					}
