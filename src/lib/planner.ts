@@ -2147,11 +2147,18 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// Keith: back up only until there is room to turn round; from there it turns and plows the snow
 		// beside its track on the way, rather than backing the rest of the way over cleared ground
 		if (turnFirst && from - to > 5) {
-			const At = pointAt(nd.pts, to);
-			if (spinIn(At.p))
-				for (let d = from; d >= to + 4; d -= 0.1)
+			// the last spot near `to` where it can spin back to face out along the pass again (it backs
+			// the little rest of the way from there)
+			let dBot = -1;
+			for (let d = to; d <= from - 4; d += 0.1)
+				if (spinIn(pointAt(nd.pts, d).p)) {
+					dBot = d;
+					break;
+				}
+			if (dBot >= 0)
+				for (let d = from; d >= dBot + 4; d -= 0.1)
 					if (spinIn(pointAt(nd.pts, d).p)) {
-						const back = slice(nd.pts, d, to),
+						const back = slice(nd.pts, d, dBot),
 							line = besideLine(back);
 						if (!line) break;
 						if (from - d > 0.05) move('reverse', slice(nd.pts, from, d), label);
@@ -2160,7 +2167,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						stampE(line);
 						lastPlow = null;
 						syncPose();
-						pivot(At.p, At.h, 'Spin on cleared ground');
+						const Ab = pointAt(nd.pts, dBot);
+						pivot(Ab.p, Ab.h, 'Spin on cleared ground');
+						if (dBot - to > 0.05) move('reverse', slice(nd.pts, dBot, to), label);
 						return;
 					}
 		}
