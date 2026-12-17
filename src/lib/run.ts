@@ -6,7 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
-import { plan, STUCK_R, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark } from './planner';
+import { plan, STUCK_R, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark, type Block } from './planner';
 
 export interface AreaXY {
 	id: string;
@@ -15,6 +15,7 @@ export interface AreaXY {
 	holes: Pt[][];
 	throwEdges: number[];
 	stuck?: Pt[];
+	blocks?: Block[];
 }
 
 export interface PathXY {

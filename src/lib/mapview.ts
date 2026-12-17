@@ -5,7 +5,7 @@ import { CORE, pivotBack } from './planner';
 import type { CorridorPlan } from './cells';
 import type { SiteState } from './store';
 
-export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | 'stuck' | null;
+export type Tool = 'area' | 'nogo' | 'path' | 'dock' | 'entry' | 'throw' | 'stuck' | 'block' | 'rect' | null;
 
 export interface MapHandlers {
 	click(ll: LL): void;
@@ -112,6 +112,16 @@ export class MapView {
 			for (const q of a.stuck ?? []) {
 				L.circle(q, { radius: 0.6, color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.35, interactive: false }).addTo(this.gShape);
 				L.circleMarker(q, { radius: 4, color: '#fff', weight: 1, fillColor: C.bad, fillOpacity: 1, interactive: false }).addTo(this.gShape);
+			}
+			// Keith's own blocks of paths, numbered in their order
+			let bn = 0;
+			for (const b of a.blocks ?? []) {
+				bn++;
+				if (!b.pts || b.pts.length < 3) continue;
+				const col = b.type === 'sidewalk' ? '#c77dff' : '#4cc9f0';
+				L.polygon(b.pts, { color: col, weight: on ? 2 : 1, dashArray: '4 4', fillOpacity: 0.06, interactive: false }).addTo(this.gShape);
+				const c = b.pts.reduce((m, q) => [m[0] + q[0] / b.pts!.length, m[1] + q[1] / b.pts!.length], [0, 0]);
+				L.marker(c as LL, { interactive: false, icon: L.divIcon({ className: '', html: `<div style="color:${col};font:600 12px system-ui;text-shadow:0 0 3px #000;white-space:nowrap">${bn}. ${b.name}</div>`, iconSize: [0, 0] }) }).addTo(this.gShape);
 			}
 			a.holes.forEach((hole, hi) => {
 				L.polygon(hole, { color: C.bad, weight: 2, fillColor: C.bad, fillOpacity: 0.25 })

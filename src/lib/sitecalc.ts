@@ -2,7 +2,7 @@
 // plan exactly the same thing and agree on when a search result still fits the layout.
 import { DEFAULTS, FT, IN, type PlanOptions, type Pt } from './planner';
 import { LocalFrame, type LL } from './geo';
-import { PDEF, type Params, type SiteState } from './store';
+import { PDEF, type AreaState, type Params, type SiteState } from './store';
 import type { OptInput } from './optimise';
 
 export const paramsOf = (S: SiteState): Params => ({ ...PDEF, ...S.params });
@@ -39,13 +39,17 @@ export function optsOf(p: Params): Partial<PlanOptions> {
 export function optSigOf(S: SiteState): string {
 	const p = paramsOf(S);
 	return JSON.stringify([
-		S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges, a.stuck ?? []]),
+		S.areas.map((a) => [a.id, a.outer, a.holes, a.throwEdges, a.stuck ?? [], a.blocks ?? []]),
 		S.paths.map((x) => x.pts),
 		S.dock,
 		runIdsOf(S),
 		[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius, p.turnFirst ?? true]
 	]);
 }
+
+/** an area's own blocks of paths in metres, in their order */
+export const blocksXY = (a: AreaState, f: LocalFrame) =>
+	(a.blocks ?? []).map((b) => ({ type: b.type, name: b.name, laps: b.laps, pts: b.pts?.map(f.toXY) }));
 
 /** the planner's input for the whole run, in metres on a local frame */
 export function planInput(S: SiteState): OptInput | null {
@@ -54,7 +58,7 @@ export function planInput(S: SiteState): OptInput | null {
 	const p = paramsOf(S);
 	const f = new LocalFrame([...areas.flatMap((a) => a.outer), S.dock] as LL[]);
 	return {
-		areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY) })),
+		areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY), blocks: blocksXY(a, f) })),
 		paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
 		dock: f.toXY(S.dock as LL),
 		runIds: runIdsOf(S),

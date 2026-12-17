@@ -5,7 +5,7 @@
 	import { startModel } from '../lib/learn';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { describe as describeOpt } from '../lib/optimise';
-	import { optsOf, optSigOf, planInput, searchInput, sigHash } from '../lib/sitecalc';
+	import { blocksXY, optsOf, optSigOf, planInput, searchInput, sigHash } from '../lib/sitecalc';
 	import { corridorPlan, type CorridorPlan } from '../lib/cells';
 	import { inset, shapeRings } from '../lib/laps';
 	import { LocalFrame, type LL } from '../lib/geo';
@@ -53,6 +53,8 @@
 		entry: 'Tap the point inside the area where the robot drives in from the dock. It drives there straight, forward only.',
 		path: 'A pathway joins two areas, or the dock and an area. Tap its start, the bends and its end; ends just short of an area are carried in. Press Finish when done.',
 		throw: 'Tap edges of the selected area where snow may be thrown out (green). Tap again to remove.',
+		block: 'Tap each corner of the block, over the area it belongs to. Tap the first point or press Finish to close it.',
+		rect: 'A rectangle block: tap two corners along one side, then a third tap sets how wide it is.',
 		stuck: 'Tap where your Yarbo really got stuck, inside the selected area. The plans never spin near these spots (red). Tap a spot again to remove it.',
 		none: 'Tap an area to select it. Untick “Lock edges” to move points: drag white corners to adjust, tap a small dot to add a corner, right-click or long-press to delete one. Yellow pathway points drag too.'
 	};
@@ -96,6 +98,14 @@
 		} else if (tool === 'nogo' && draft.length >= 3 && active) {
 			active.holes = [...active.holes, draft];
 			made = 'nogo';
+		} else if ((tool === 'block' || tool === 'rect') && draft.length >= 3) {
+			const pts = tool === 'rect' ? rectOf(draft) : draft;
+			const a = areaAt(pts[0]) ?? active;
+			if (a) {
+				a.blocks = [...(a.blocks ?? []), { id: uid(), name: nextName('Block', (a.blocks ?? []).map((b) => b.name)), type: 'lanes', pts }];
+				S.activeArea = a.id;
+				made = 'block';
+			}
 		} else if (tool === 'path' && draft.length >= 2) {
 			S.paths = [...S.paths, { id: uid(), name: nextName('Path', S.paths.map((x) => x.name)), pts: draft }];
 			made = 'path';
@@ -103,12 +113,38 @@
 		draft = [];
 		return made;
 	}
+	/** a rectangle from two corners along one side and a tap that sets its width */
+	function rectOf(d: LL[]): LL[] {
+		const [a, b, c] = d,
+			k = Math.cos((a[0] * Math.PI) / 180),
+			X = (q: LL) => [(q[1] - a[1]) * k, q[0] - a[0]],
+			Y = (v: number[]): LL => [a[0] + v[1], a[1] + v[0] / k],
+			B = X(b),
+			C = X(c),
+			L = Math.hypot(B[0], B[1]) || 1e-12,
+			n = [-B[1] / L, B[0] / L],
+			w = C[0] * n[0] + C[1] * n[1];
+		return [a, b, Y([B[0] + n[0] * w, B[1] + n[1] * w]), Y([n[0] * w, n[1] * w])];
+	}
+	function moveBlock(a: AreaState, i: number, d: number) {
+		const l = [...(a.blocks ?? [])],
+			j = i + d;
+		if (j < 0 || j >= l.length) return;
+		[l[i], l[j]] = [l[j], l[i]];
+		a.blocks = l;
+		changed();
+	}
+	function addBoundary() {
+		if (!active) return;
+		active.blocks = [...(active.blocks ?? []), { id: uid(), name: 'Boundary', type: 'boundary', laps: 4 }];
+		changed();
+	}
 	function setTool(t: Tool, force = false) {
 		if (draft.length) {
 			commitDraft();
 			changed();
 		}
-		if (t === 'nogo' || t === 'throw') {
+		if (t === 'nogo' || t === 'throw' || t === 'block' || t === 'rect') {
 			if (!active) {
 				hint = 'Select an area first: tap it on the map or in the list.';
 				return;
@@ -122,9 +158,11 @@
 		const made = commitDraft();
 		changed();
 		setTool(null, true);
+		if (made === 'block') hint = 'Block added. Set its type and order in the list, and pick the “My blocks” pattern to run them.';
 		if (made === 'area') hint = 'Area added. Pathways are separate: add them with New pathway whenever you like.';
 	}
 	const minDraft = $derived(tool === 'path' ? 2 : 3);
+	const rectDone = () => tool === 'rect' && draft.length === 3;
 	function undoPoint() {
 		draft = draft.slice(0, -1);
 		redrawShape();
@@ -277,7 +315,7 @@
 	function runArgs(f: LocalFrame, areas: AreaState[], mode: Mode) {
 		const [base, ao] = mode === 'best' ? (['lanes', optOk ? $state.snapshot(p.opt!.areaOpts) : {}] as const) : ([mode, {}] as const);
 		return {
-			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY) })),
+			areas: areas.map((a) => ({ id: a.id, name: a.name, outer: a.outer.map(f.toXY), holes: a.holes.map((h) => h.map(f.toXY)), throwEdges: [...a.throwEdges], stuck: (a.stuck ?? []).map(f.toXY), blocks: blocksXY(a, f) })),
 			paths: S.paths.map((x) => ({ id: x.id, name: x.name, pts: x.pts.map(f.toXY) })),
 			dock: S.dock ? f.toXY(S.dock as LL) : null,
 			runIds: [...runIds],
@@ -376,6 +414,7 @@
 		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'trident', label: 'Trident turns (experiment)' },
 		{ k: 'ring', label: 'Edge ring first' },
+		{ k: 'blocks', label: 'My blocks' },
 		{ k: 'free', label: 'Learned planner (experiment)' },
 		{ k: 'ideal', label: 'Ideal (reference)' }
 	];
@@ -856,10 +895,14 @@
 			if (cancelled) return;
 			mv = new MapView(mapEl, L, {
 				click(ll) {
-					if (tool === 'area' || tool === 'nogo' || tool === 'path') {
+					if (tool === 'area' || tool === 'nogo' || tool === 'path' || tool === 'block' || tool === 'rect') {
 						// a pathway's first point snaps to the dock when it is close
 						if (tool === 'path' && !draft.length && S.dock && metres(ll, S.dock) < 4) ll = [...S.dock] as LL;
 						draft = [...draft, ll];
+						if (rectDone()) {
+							finish();
+							return;
+						}
 						redrawShape();
 					} else if (tool === 'stuck') {
 						if (!active) return;
@@ -1028,6 +1071,10 @@
 			<button class:on={tool === 'throw'} onclick={() => setTool('throw')} disabled={!active}>Throw edges</button>
 			<button class:on={tool === 'stuck'} onclick={() => setTool('stuck')} disabled={!active}>Stuck spots</button>
 		</div>
+		<div class="row">
+			<button class:on={tool === 'rect'} onclick={() => setTool('rect')} disabled={!active}>Block: rectangle</button>
+			<button class:on={tool === 'block'} onclick={() => setTool('block')} disabled={!active}>Block: own shape</button>
+		</div>
 		<label class="check"
 			><input type="checkbox" bind:checked={locked} onchange={redrawShape} /> Lock edges, pathways and dock (untick to move their points)</label
 		>
@@ -1063,6 +1110,38 @@
 				<li class="hint">No pathways yet. Add as many as you like; each joins two areas or the dock and an area.</li>
 			{/each}
 		</ul>
+
+		<h3>Blocks{active ? ` in ${active.name}` : ''}</h3>
+		{#if active}
+			<ul class="items">
+				{#each active.blocks ?? [] as b, i (b.id)}
+					<li class="blk">
+						<b>{i + 1}.</b>
+						<input type="text" value={b.name} onchange={(e) => { b.name = (e.currentTarget as HTMLInputElement).value.trim() || b.name; changed(); }} aria-label="Block name" />
+						<button class="x" onclick={() => { active.blocks = (active.blocks ?? []).filter((x) => x.id !== b.id); changed(); }} aria-label={'Delete ' + b.name}>✕</button>
+						<span class="brk"></span>
+						<select value={b.type} onchange={(e) => { b.type = (e.currentTarget as HTMLSelectElement).value as typeof b.type; changed(); }} aria-label="Block type">
+							{#if b.pts}
+								<option value="lanes">Normal (back and forth)</option>
+								<option value="sidewalk">Sidewalk (in and back out)</option>
+							{:else}
+								<option value="boundary">Boundary laps</option>
+							{/if}
+						</select>
+						{#if b.type === 'boundary'}
+							<input class="laps" type="number" min="1" max="10" value={b.laps ?? 4} onchange={(e) => { b.laps = Math.max(1, Math.round(+(e.currentTarget as HTMLInputElement).value || 1)); changed(); }} aria-label="Laps" />
+						{/if}
+						<button class="x" onclick={() => moveBlock(active, i, -1)} disabled={i === 0} aria-label="Move up">↑</button>
+						<button class="x" onclick={() => moveBlock(active, i, 1)} disabled={i === (active.blocks?.length ?? 0) - 1} aria-label="Move down">↓</button>
+					</li>
+				{:else}
+					<li class="hint">No blocks yet. Draw rectangles or your own shapes over this area; they run in this list's order with the “My blocks” pattern.</li>
+				{/each}
+			</ul>
+			<div class="row"><button onclick={addBoundary}>Add boundary laps</button></div>
+		{:else}
+			<p class="hint">Select an area to draw its blocks.</p>
+		{/if}
 
 		<h2>3. Run</h2>
 		<div class="row">
@@ -1114,6 +1193,9 @@
 			</button>
 			<button role="radio" aria-checked={p.mode === 'ring'} class:on={p.mode === 'ring'} onclick={() => setParam('mode', 'ring')}>
 				<b>Edge ring first</b><span>The fewest turn spots: first a band of laps round the edge, plowed forwards all the way and wide enough to spin anywhere in it. Then straight lanes from edge to edge, turning 90° in the band at each end, so it never backs out of a lane. Where the band doesn't fit (a small area), that area uses the best other pattern.</span>
+			</button>
+			<button role="radio" aria-checked={p.mode === 'blocks'} class:on={p.mode === 'blocks'} onclick={() => setParam('mode', 'blocks')}>
+				<b>My blocks</b><span>Your own plan: the blocks you drew in each area, in your order. Normal: back and forth, turning at the ends. Sidewalk: each pass forward in and back out along its own track, then over to the next. Boundary: laps round the edge. Runs as drawn; spins on snow show red. Areas with no blocks use Straight lanes.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'trident'} class:on={p.mode === 'trident'} onclick={() => setParam('mode', 'trident')}>
 				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>
@@ -1618,6 +1700,19 @@
 		gap: 6px;
 		padding: 3px 4px;
 		border-radius: 6px;
+	}
+	.items li.blk {
+		flex-wrap: wrap;
+	}
+	.items li.blk .brk {
+		flex-basis: 100%;
+		height: 0;
+	}
+	.items li.blk select {
+		flex: 1;
+	}
+	.items li.blk .laps {
+		width: 3.5em;
 	}
 	.items li.on {
 		background: #1c3442;

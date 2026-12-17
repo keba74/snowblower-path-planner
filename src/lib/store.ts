@@ -41,6 +41,19 @@ export interface AreaState {
 	throwEdges: number[];
 	/** places where the real machine got stuck: no spins there */
 	stuck?: LL[];
+	/** Keith's own blocks of paths in this area, run in this order (pattern "My blocks") */
+	blocks?: BlockState[];
+}
+
+/** A block of paths: lanes back and forth, sidewalk passes in and back out, or laps round the edge. */
+export interface BlockState {
+	id: string;
+	name: string;
+	type: 'lanes' | 'sidewalk' | 'boundary';
+	/** the shape; none for a boundary block (it is the area's edge) */
+	pts?: LL[];
+	/** boundary: laps, each a pass width in with the overlap */
+	laps?: number;
 }
 
 /** A pathway: a line the robot plows from the dock or one area into another. */

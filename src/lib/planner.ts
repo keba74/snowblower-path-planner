@@ -14,7 +14,7 @@ import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStr
 import { splitParts, laneSegs, growPart, corridorPlan, type CorridorPlan } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring' | 'blocks';
 
 export interface Area {
 	outer: Pt[];
@@ -22,6 +22,22 @@ export interface Area {
 	throwEdges: number[];
 	/** places where the real machine got stuck (Keith marks them): it never spins near them */
 	stuck?: Pt[];
+	/** Keith's own blocks of paths, run in this order (mode 'blocks') */
+	blocks?: Block[];
+}
+/**
+ * A block of paths Keith draws: 'lanes' back and forth across it with turns at the ends, 'sidewalk'
+ * each pass forward in and back out along its own track, then over to the next, 'boundary' laps
+ * round the area's edge (no shape: the area itself).
+ */
+export interface Block {
+	type: 'lanes' | 'sidewalk' | 'boundary';
+	name: string;
+	pts?: Pt[];
+	/** boundary: how many laps (each a pass width in, with the overlap) */
+	laps?: number;
+	/** the passes' direction (radians); default along the block's longest side */
+	angle?: number;
 }
 /** how far round a marked stuck place no spin circle may reach, m */
 export const STUCK_R = 0.6;
@@ -1045,6 +1061,12 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		);
 		return r2;
 	}
+	if (opts.mode === 'blocks') {
+		if (area.blocks?.length) return planOne(area, entry, opts, dock);
+		const r = plan(area, entry, { ...opts, mode: 'lanes' }, dock);
+		if (!('error' in r)) r.warnings.unshift('No blocks drawn in this area yet, so it uses Straight lanes.');
+		return r;
+	}
 	if (opts.mode === 'ring' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// edge ring first: the lane direction that turns only on cleared ground, then the cheapest. Where
 		// the ring doesn't fit well enough (a small or narrow area), the best of the other patterns.
@@ -1120,7 +1142,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const twoStep = P.mode === 'twostep';
 	/** Ideal reference: plain back-and-forth lanes, turning 90° anywhere as if it never got stuck */
 	// Edge ring first runs on the ideal's runner, but with the real rules
-	const ringMode = P.mode === 'ring' || !!P.ringFirst;
+	const blockList = P.mode === 'blocks' && area.blocks?.length ? area.blocks : null;
+	const ringMode = P.mode === 'ring' || !!P.ringFirst || !!blockList;
 	const ideal = P.mode === 'ideal' || ringMode;
 	const turnFirst = P.turnFirst !== false && !ideal;
 	const STUB = 'Lane end behind spin zone';
@@ -3781,7 +3804,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// the band: enough laps that a full spin fits in it, its middle the spin spot at each lane end
 		const K = ring ? Math.max(2, Math.ceil((2 * halfFoot + 0.15) / s)) : 0,
 			ringMid = P.margin + (K * s) / 2;
-		if (!redo) {
+		if (!redo && !blockList) {
 			// like Yarbo's Parallel pattern: split into parts, each back and forth in its own direction
 			// (edge ring first: the lanes start with the middle of the tracks on the band's middle line)
 			const Q = ring ? inset(rings0, ringMid + BACK) : inset(rings0, M);
@@ -3963,9 +3986,10 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const o = fwd ? [...r.slice(i + 1), ...r.slice(0, i + 1)] : [...r.slice(0, i + 1).reverse(), ...r.slice(i + 1).reverse()];
 				return [x, ...o, x];
 			};
+			const runBand = (KK: number, nm = 'Edge ring') => {
 			// in from the entry: straight, then a curve onto the innermost lap, plowing all the way
-			const lines = Array.from({ length: K }, (_, j) => lapLine(j));
-			let jStart = K - 1;
+			const lines = Array.from({ length: KK }, (_, j) => lapLine(j));
+			let jStart = KK - 1;
 			while (jStart > 0 && !lines[jStart]) jStart--;
 			let fwd = true;
 			{
@@ -3987,7 +4011,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							if (!best || c < best.c) best = { pts: t > 0.05 ? [p, ...ap] : ap, c, fwd: f };
 						}
 				if (best && best.c < 4) {
-					plowR(best.pts, 'Edge ring: in from the entry', true);
+					plowR(best.pts, `${nm}: in from the entry`, true);
 					fwd = best.fwd;
 				}
 			}
@@ -3997,8 +4021,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (!r) continue;
 				const loop = loopFrom(r, p, fwd);
 				if (len(sub(loop[0], p)) > 1.5) moveR(loop[0], angOf(sub(loop[1], loop[0])));
-				else if (len(sub(loop[0], p)) > 0.05) plowR([p, loop[0]], 'Edge ring: out to the next lap', true);
-				plowR(loop, `Edge ring lap ${jStart - j + 1} of ${jStart + 1}`, true);
+				else if (len(sub(loop[0], p)) > 0.05) plowR([p, loop[0]], `${nm}: out to the next lap`, true);
+				plowR(loop, `${nm} lap ${jStart - j + 1} of ${jStart + 1}`, true);
 				// a little way on along the lap just made, so the step out to the next is gentle
 				if (j > 0) {
 					const ws: Pt[] = [p];
@@ -4007,15 +4031,104 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						L += len(sub(loop[i], ws[ws.length - 1]));
 						ws.push(loop[i]);
 					}
-					move('transit', ws, 'Edge ring: along the lap just made');
+					move('transit', ws, `${nm}: along the lap just made`);
 					sync();
 				}
 			}
+			};
+			if (blockList) {
+				// Keith's own blocks, one after another in his order
+				const ringOf = (q: Pt[]) => (ringsArea([q]) < 0 ? q.slice().reverse() : q);
+				// once laps round the edge are made, passes stop where the spin centre is on the laps' middle
+				let edgeIn = M;
+				const inArea = (q: Pt) => inside(q, A) && edgeDist(q) >= edgeIn - 0.02;
+				// a pass kept to the stretches inside the area (clear of its edge by the margin)
+				const clipIn = (a: Pt, b: Pt): [Pt, Pt][] => {
+					const L = len(sub(b, a)),
+						n = Math.max(1, Math.ceil(L / 0.05)),
+						out: [Pt, Pt][] = [];
+					let st: Pt | null = null,
+						last: Pt | null = null;
+					for (let i = 0; i <= n; i++) {
+						const q = add(a, mul(sub(b, a), i / n));
+						if (inArea(q)) {
+							if (!st) st = q;
+							last = q;
+						} else if (st) {
+							if (len(sub(last!, st)) > 0.3) out.push([st, last!]);
+							st = null;
+						}
+					}
+					if (st && len(sub(last!, st)) > 0.3) out.push([st, last!]);
+					return out;
+				};
+				blockList.forEach((bk, bi) => {
+					const nm = bk.name || `Block ${bi + 1}`;
+					if (bk.type === 'boundary') {
+						const n = Math.max(1, Math.round(bk.laps ?? K));
+						// like the edge ring: in on a curve, innermost lap first, out to the edge
+						runBand(n, nm);
+						if (n * s >= 2 * halfFoot) edgeIn = Math.max(edgeIn, P.margin + (n * s) / 2 + BACK);
+						return;
+					}
+					if (!bk.pts || bk.pts.length < 3) return;
+					const poly = ringOf(bk.pts);
+					let th = bk.angle;
+					if (th === undefined) {
+						let bl = -1;
+						for (let i = 0; i < poly.length; i++) {
+							const e = sub(poly[(i + 1) % poly.length], poly[i]);
+							if (len(e) > bl) {
+								bl = len(e);
+								th = angOf(e);
+							}
+						}
+					}
+					const lines = laneSegs([poly], th!, s, hw)
+						.map((line) => line.flatMap(([a, b]) => clipIn(a, b)))
+						.filter((l) => l.length);
+					if (!lines.length) {
+						warnings.push(`${nm} has no room for a pass inside the area.`);
+						return;
+					}
+					sync();
+					// start at the side and the end nearest the machine
+					const dS = (x: [Pt, Pt]) => Math.min(len(sub(x[0], p)), len(sub(x[1], p)));
+					if (dS(lines[lines.length - 1][0]) < dS(lines[0][0])) lines.reverse();
+					let fwd = len(sub(lines[0][0][0], p)) <= len(sub(lines[0][0][1], p));
+					let k = 0;
+					for (const line of lines) {
+						for (const sg of fwd ? line : line.slice().reverse()) {
+							const a = fwd ? sg[0] : sg[1],
+								b = fwd ? sg[1] : sg[0];
+							moveR(a, angOf(sub(b, a)));
+							// on into the laps until the middle of the tracks is on their middle line
+							let bb = b;
+							if (edgeIn > M) {
+								const u = dir(angOf(sub(b, a)));
+								for (let e = 0.05; e <= 2 * BACK + 1e-9; e += 0.05) {
+									const q = add(b, mul(u, e));
+									if (!inside(q, A) || edgeDist(q) < P.margin + hw || edgeDist(q) > edgeIn + 0.3) break;
+									bb = q;
+								}
+							}
+							plowR([a, bb], `${nm}: pass ${++k}`);
+							// a sidewalk: back out along its own track to where the pass started
+							if (bk.type === 'sidewalk') {
+								move('reverse', [bb, a], `${nm}: back out along the pass`);
+								sync();
+							}
+						}
+						// normal blocks go back and forth; sidewalks always go in from the same side
+						if (bk.type === 'lanes') fwd = !fwd;
+					}
+				});
+			} else runBand(K);
 		}
 		// the corners outside the rounded band (Keith): straight in to the edge from the band, plowing,
 		// and back out along its own track
 		const pokes: { S: Pt; E: Pt }[] = [];
-		for (const ring0 of ring ? rings0 : []) {
+		for (const ring0 of ring && !blockList ? rings0 : []) {
 			const n = ring0.length;
 			for (let i = 0; i < n; i++) {
 				const V = ring0[i],
