@@ -2856,7 +2856,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (st.kind === 'pivot' ? false : polyLen(st.pts) <= 0.01) continue;
 			// Keith: never drive forwards over cleared ground when it could be plowing. A long straight
 			// drive with snow a lane or two to the side plows that instead, easing over and back.
-			if (st.kind === 'transit' && (turnFirst || ringMode) && !trident) {
+			if (st.kind === 'transit' && (turnFirst || ringMode)) {
 				const L = polyLen(st.pts);
 				if (L >= 6 && len(sub(st.pts[st.pts.length - 1], st.pts[0])) > 0.98 * L) {
 					syncPose();
