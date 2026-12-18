@@ -31,7 +31,8 @@ export function optsOf(p: Params): Partial<PlanOptions> {
 		spine: p.spine ?? true,
 		edgeLaps: p.edgeLaps ?? 0,
 		zoneAccess: p.zoneAccess ?? 'lane',
-		zoneRadius: (p.zoneRadius ?? 10) * FT
+		zoneRadius: (p.zoneRadius ?? 10) * FT,
+		ringRadius: (p.ringRadius ?? 5) * FT
 	};
 }
 
@@ -43,7 +44,7 @@ export function optSigOf(S: SiteState): string {
 		S.paths.map((x) => x.pts),
 		S.dock,
 		runIdsOf(S),
-		[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius, p.turnFirst ?? true]
+		[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius, p.turnFirst ?? true, p.ringRadius ?? 5]
 	]);
 }
 

@@ -80,6 +80,8 @@ export interface PlanOptions {
 	ringOrder?: number[];
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
 	zoneRadius?: number;
+	/** Edge ring first / boundary laps: tightest curve the band's corners may turn (m); the laps follow the edge but never tighter */
+	ringRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
 	/** Keith's rule: at the end of a pass with snow both sides, carve a trident (spin hole) and turn,
@@ -3948,7 +3950,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		};
 		if (ring) {
 			sync();
-			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
+			const rz = P.ringRadius ? Math.max(0.3, P.ringRadius) : Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
 			// lap j's line, corners rounded both ways so no lap turns sharply on fresh snow
 			const lapLine = (j: number): Pt[] | null => {
 				const rs = roundedRing(rings0, P.margin + hw + j * s, rz);
@@ -4334,7 +4336,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			}
 			// a spot on the band near the entry to turn round on (the turning pad for the run on from here)
-			const rz = Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
+			const rz = P.ringRadius ? Math.max(0.3, P.ringRadius) : Math.max(1, Math.min(R, P.zoneRadius ?? R, rhoL));
 			let Hp: Pt | null = null,
 				bd = Infinity;
 			for (const r of roundedRing(rings0, ringMid, rz))

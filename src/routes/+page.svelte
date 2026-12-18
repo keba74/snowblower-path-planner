@@ -65,6 +65,7 @@
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
 		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners', 'trident'], note: 'Fewest spin zones: used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
+		{ k: 'ringRadius', label: 'Edge ring corner curve', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['ring', 'blocks'], note: 'Edge ring first and boundary laps follow the edge, but where it turns tighter than this the laps round the corner off at this radius. Bigger is safer but leaves more snow in tight corners, and narrow parts may not fit a ring at all.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
 		{ k: 'overlap', label: 'Overlap between passes', unit: 'in', min: 0, max: 12, step: 0.5 },
