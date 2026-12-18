@@ -16,6 +16,8 @@
 	let S = $state<SiteState>(emptySite());
 	let tool = $state<Tool>(null);
 	let draft = $state<LL[]>([]);
+	/** the block being moved, resized or turned on the map */
+	let selBlock = $state<string | null>(null);
 	let result = $state.raw<RunResult | null>(null);
 	let error = $state('');
 	let hint = $state('Pick “New area”, then tap the corners of the area on the map.');
@@ -243,7 +245,7 @@
 		if (plan) schedule();
 	}
 	function redrawShape() {
-		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[], locked);
+		mv?.drawShape($state.snapshot(S) as SiteState, tool, $state.snapshot(draft) as LL[], locked, selBlock);
 	}
 	function opts() {
 		return optsOf(p);
@@ -1001,7 +1003,20 @@
 					x.pts.splice(i, 1);
 					changed();
 				},
-				draftClosed: finish
+				draftClosed: finish,
+				blockSelected(areaId, id) {
+					if (S.activeArea !== areaId) selectArea(areaId);
+					selBlock = selBlock === id ? null : id;
+					hint = selBlock ? 'Drag a corner to resize or reshape the block, the square in the middle to move it, the round handle to turn it. Tap the block again when done.' : HINT[tool ?? 'none'];
+					redrawShape();
+				},
+				blockEdited(areaId, id, pts, done) {
+					const b = S.areas.find((a) => a.id === areaId)?.blocks?.find((x) => x.id === id);
+					if (!b) return;
+					b.pts = pts;
+					if (done) changed();
+					else redrawShape();
+				}
 			});
 			mv.onTiles = (ok) => (tilesOk = ok);
 			fx = new SnowFx(mv.map);
@@ -1116,7 +1131,7 @@
 			<ul class="items">
 				{#each active.blocks ?? [] as b, i (b.id)}
 					<li class="blk">
-						<b>{i + 1}.</b>
+						<button class="x" class:on={selBlock === b.id} onclick={() => { selBlock = selBlock === b.id ? null : b.id; hint = selBlock ? 'Drag a corner to resize or reshape the block, the square in the middle to move it, the round handle to turn it. Tap the block again when done.' : HINT[tool ?? 'none']; redrawShape(); }} disabled={!b.pts} aria-label={'Edit ' + b.name} title="Move, resize or turn on the map">{i + 1}</button>
 						<input type="text" value={b.name} onchange={(e) => { b.name = (e.currentTarget as HTMLInputElement).value.trim() || b.name; changed(); }} aria-label="Block name" />
 						<button class="x" onclick={() => { active.blocks = (active.blocks ?? []).filter((x) => x.id !== b.id); changed(); }} aria-label={'Delete ' + b.name}>✕</button>
 						<span class="brk"></span>
@@ -1842,6 +1857,16 @@
 	:global(.vtx) {
 		background: #fff;
 		border: 2px solid var(--plow);
+		border-radius: 50%;
+	}
+	:global(.bmove) {
+		background: #4cc9f0;
+		border: 3px solid #fff;
+		border-radius: 4px;
+	}
+	:global(.brot) {
+		background: #fff;
+		border: 4px solid #4cc9f0;
 		border-radius: 50%;
 	}
 	:global(.mid) {

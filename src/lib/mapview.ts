@@ -19,6 +19,8 @@ export interface MapHandlers {
 	pathVertexMoved(id: string, i: number, ll: LL, done: boolean): void;
 	pathVertexDeleted(id: string, i: number): void;
 	draftClosed(): void;
+	blockSelected(areaId: string, id: string): void;
+	blockEdited(areaId: string, id: string, pts: LL[], done: boolean): void;
 }
 
 const C = { plow: '#ff7a1a', zone: '#4fc3ff', rev: '#b48cff', tr: '#e6eef2', bad: '#ff3b4e', risk: '#ffb020', ok: '#3ddc97', ice: '#bfe6ff' };
@@ -81,7 +83,7 @@ export class MapView {
 		return this.L.divIcon({ className: cls, iconSize: [s, s] });
 	}
 
-	drawShape(S: SiteState, tool: Tool, draft: LL[], locked = false) {
+	drawShape(S: SiteState, tool: Tool, draft: LL[], locked = false, selBlock: string | null = null) {
 		const { L, h } = this;
 		this.gShape.clearLayers();
 		if (!this.dragging) this.gEdit.clearLayers();
@@ -119,7 +121,12 @@ export class MapView {
 				bn++;
 				if (!b.pts || b.pts.length < 3) continue;
 				const col = b.type === 'sidewalk' ? '#c77dff' : '#4cc9f0';
-				L.polygon(b.pts, { color: col, weight: on ? 2 : 1, dashArray: '4 4', fillOpacity: 0.06, interactive: false }).addTo(this.gShape);
+				const sel = b.id === selBlock;
+				const bp = L.polygon(b.pts, { color: col, weight: sel ? 3 : on ? 2 : 1, dashArray: sel ? undefined : '4 4', fillOpacity: sel ? 0.15 : 0.06, interactive: !tool }).addTo(this.gShape);
+				bp.on('click', (e: Leaflet.LeafletMouseEvent) => {
+					L.DomEvent.stopPropagation(e);
+					h.blockSelected(a.id, b.id);
+				});
 				const c = b.pts.reduce((m, q) => [m[0] + q[0] / b.pts!.length, m[1] + q[1] / b.pts!.length], [0, 0]);
 				L.marker(c as LL, { interactive: false, icon: L.divIcon({ className: '', html: `<div style="color:${col};font:600 12px system-ui;text-shadow:0 0 3px #000;white-space:nowrap">${bn}. ${b.name}</div>`, iconSize: [0, 0] }) }).addTo(this.gShape);
 			}
@@ -136,6 +143,51 @@ export class MapView {
 			L.polyline(pth.pts, { color: '#ffd166', weight: 2, opacity: 0.9 }).bindTooltip(pth.name, { sticky: true }).addTo(this.gShape);
 		}
 		if (this.dragging) return;
+		// the selected block: drag a corner to resize or reshape, the middle to move, the round handle to rotate
+		const selA = S.areas.find((a) => a.blocks?.some((b) => b.id === selBlock));
+		const selB = selA?.blocks?.find((b) => b.id === selBlock);
+		if (!tool && selA && selB?.pts && selB.pts.length >= 3) {
+			const pts0 = selB.pts.map((q) => [...q] as LL);
+			const c0: LL = [pts0.reduce((t, q) => t + q[0], 0) / pts0.length, pts0.reduce((t, q) => t + q[1], 0) / pts0.length];
+			const k = Math.cos((c0[0] * Math.PI) / 180);
+			const toXY = (q: LL) => [(q[1] - c0[1]) * k, q[0] - c0[0]];
+			const fromXY = (v: number[], c: LL = c0): LL => [c[0] + v[1], c[1] + v[0] / k];
+			const edit = (pts: LL[], done: boolean) => h.blockEdited(selA.id, selB.id, pts, done);
+			const drag = (m: Leaflet.Marker, f: (ll: LL) => LL[]) => {
+				m.on('dragstart', () => (this.dragging = true));
+				m.on('drag', () => {
+					const ll = m.getLatLng();
+					edit(f([ll.lat, ll.lng]), false);
+				});
+				m.on('dragend', () => {
+					this.dragging = false;
+					const ll = m.getLatLng();
+					edit(f([ll.lat, ll.lng]), true);
+				});
+			};
+			pts0.forEach((p, i) => {
+				const m = L.marker(p, { icon: this.icon('vtx', 16), draggable: true }).addTo(this.gEdit);
+				drag(m, (ll) => pts0.map((q, j) => (j === i ? ll : q)));
+			});
+			const mc = L.marker(c0, { icon: this.icon('bmove', 22), draggable: true }).bindTooltip('Drag to move').addTo(this.gEdit);
+			drag(mc, (ll) => pts0.map((q) => [q[0] + ll[0] - c0[0], q[1] + ll[1] - c0[1]] as LL));
+			// a fixed distance above the middle handle on screen, so it's always in view next to it
+			const cp = this.map.latLngToContainerPoint(c0 as Leaflet.LatLngTuple);
+			const hl = this.map.containerPointToLatLng([cp.x, cp.y - 48]);
+			const hr: LL = [hl.lat, hl.lng];
+			const mr = L.marker(hr, { icon: this.icon('brot', 20), draggable: true }).bindTooltip('Drag to rotate').addTo(this.gEdit);
+			const a0 = Math.atan2(...(toXY(hr).reverse() as [number, number]));
+			drag(mr, (ll) => {
+				const v = toXY(ll),
+					d = Math.atan2(v[1], v[0]) - a0,
+					cs = Math.cos(d),
+					sn = Math.sin(d);
+				return pts0.map((q) => {
+					const w = toXY(q);
+					return fromXY([w[0] * cs - w[1] * sn, w[0] * sn + w[1] * cs]);
+				});
+			});
+		}
 		// locked: the points can't be dragged by mistake
 		if (!tool && active && !locked) {
 			[active.outer, ...active.holes].forEach((arr, k) => {
