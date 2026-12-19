@@ -3712,12 +3712,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					// throw what the auger has picked up since the last throw
 					const dAlong = along + (L * u) / nu;
 					sinceThrow = 0;
-					// Aim the chute (30° to 150° either side of travel, three throw lengths) at the spot that
+					// Aim the chute (straight ahead to 90° either side of travel, never backwards; three throw lengths) at the spot that
 					// gets the snow over a throw line, or failing that furthest toward one, never onto a wrong edge.
 					const here = Dat(c);
 					let best: { score: number; land: Pt; q: number; out: boolean; wrong: boolean; rel: number } | null = null;
 					for (const sg of [1, -1])
-						for (let deg = 30; deg <= 150; deg += 15)
+						for (let deg = sg > 0 ? 0 : 15; deg <= 90; deg += 15)
 							for (const f of [1, 0.66, 0.4]) {
 								const rel = (sg * deg * Math.PI) / 180,
 									td = dir(h + rel),

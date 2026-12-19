@@ -1393,7 +1393,7 @@
 		<h2>Assumptions</h2>
 		<p class="assume">
 			Each area is entered by a pathway; the pathway's last stretch sets the heading the machine drives in on. The machine drives in on a cleared path and never spins until short gentle ribs off the entry spine have cleared a full spin circle (the turning pad). If no dock is set, it heads from the entry toward the middle of the area. The machine is a Yarbo Core (26 × 22 in, on two tracks) with the snow blower module out front (28 in wide, 42 in long overall). The path point is the front centre of the 24 in blower. It spins round the middle of its tracks, 28.5 in behind that point, so a spin needs
-			its whole 32 in radius circle cleared, out to the blower's front corners. Passes run farthest-from-the-throw-line first, and the chute (30° to 150° either side of travel, full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
+			its whole 32 in radius circle cleared, out to the blower's front corners. Passes run farthest-from-the-throw-line first, and the chute (straight ahead to 90° either side of travel, never backwards; full, two-thirds or 40% throw) always aims the snow toward the nearest throw line, so it gets relayed until a pass throws it over. Ground that gets snow thrown back on it gets a second pass. Yarbo can't import paths, so use the pass list as a guide for drawing
 			sidewalks in the Yarbo app.
 		</p>
 	</aside>
