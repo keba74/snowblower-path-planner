@@ -76,6 +76,8 @@ export interface PlanOptions {
 	ringFirst?: boolean;
 	/** internal: edge ring first with the old order (nearest lane next from the start), to compare */
 	ringNear?: boolean;
+	/** edge ring first: lanes furthest from a throw line first, sweeping toward it (Keith: snow only onto snow, toward the line) */
+	ringThrow?: boolean;
 	/** internal: edge ring first, the lane order to follow (segment number + 1, negative: the other way) */
 	ringOrder?: number[];
 	/** Fewest spin zones: tightest curve while carving the spin zones and corridors (m); the lanes keep radius. */
@@ -1076,9 +1078,26 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
 		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
 		// clears about as much as the best, then fewest spins on snow, then least driving
+		// with throw lines (Keith): snow goes out over a throw line or onto snow toward it, so the plans that
+		// get about as much out as the best come first
+		const tE = (area.throwEdges ?? []).filter((i) => i >= 0 && i < area.outer.length);
+		// share of the snow thrown onto cleared ground or over an edge that isn't a throw line
+		const badThrows = (r: PlanResult) => {
+			let bad = 0,
+				all = 0;
+			for (const st of r.steps) for (const m of st.throwMarks ?? []) {
+				all += m.amount;
+				if (m.q < 0) bad += m.amount;
+			}
+			return all > 0 ? bad / all : 0;
+		};
 		const pick = (rs: PlanResult[]) => {
 			const covMax = Math.max(...rs.map((r) => r.stats.coverage));
-			const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.03);
+			let ok = rs.filter((r) => r.stats.coverage >= covMax - 0.03);
+			if (tE.length) {
+				const vMin = Math.min(...ok.map(badThrows));
+				ok = ok.filter((r) => badThrows(r) <= vMin + 0.01);
+			}
 			const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
 			return ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
 		};
@@ -1086,8 +1105,19 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const rs = [undefined, a, a + Math.PI / 2]
 			.flatMap((d) => [false, true].map((near) => planOne(area, entry, { ...opts, laneDir: d, ringNear: near }, dock)))
 			.filter((r): r is PlanResult => !('error' in r));
+		// throw lines: also the sweep from furthest to nearest the line, with lanes along the longest throw line too
+		const nBase = rs.length;
+		if (tE.length && tE.length < area.outer.length) {
+			const o = area.outer,
+				ti = tE.reduce((x, y) => (len(sub(o[(y + 1) % o.length], o[y])) > len(sub(o[(x + 1) % o.length], o[x])) ? y : x)),
+				ta = angOf(sub(o[(ti + 1) % o.length], o[ti]));
+			for (const d of [undefined, a, a + Math.PI / 2, ta]) {
+				const r = planOne(area, entry, { ...opts, laneDir: d, ringThrow: true }, dock);
+				if (!('error' in r)) rs.push(r);
+			}
+		}
 		let best = rs.length ? pick(rs) : null;
-		if (best) best = ringRepair(area, entry, opts, dock, best, rs.indexOf(best), [undefined, a, a + Math.PI / 2], effort);
+		if (best && rs.indexOf(best) < nBase) best = ringRepair(area, entry, opts, dock, best, rs.indexOf(best), [undefined, a, a + Math.PI / 2], effort);
 		// the band pays on wide areas; on narrow ones another pattern may cost less, so the cheaper wins
 		// (Trident turns is slow, so only where neither the ring nor lanes do the job cleanly)
 		const clean = (r: PlanResult | null) => !!r && r.stats.badSpin === 0 && r.stats.coverage >= 0.9;
@@ -4173,13 +4203,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			curPart = -1;
 		while (left0.length) {
 			// finish the part it is in before starting another
-			const pool = left0.some((x) => x.part === curPart) ? left0.filter((x) => x.part === curPart) : left0;
+			// (throw lines first: the whole area sweeps from the lanes furthest from a throw line toward it,
+			// so every lane throws onto snow still to be plowed or over the line, never onto cleared ground)
+			const pool = P.ringThrow ? left0 : left0.some((x) => x.part === curPart) ? left0.filter((x) => x.part === curPart) : left0;
 			const top = Math.max(...pool.map((x) => x.d));
-			let cand = ring ? pool : pool.filter((x) => x.d >= top - 2.5);
+			let cand = ring && !P.ringThrow ? pool : pool.filter((x) => x.d >= top - 2.5);
 			// edge ring first (Keith): a new part starts with its outside lane furthest from the entry and
 			// sweeps back towards it, and the part reaching furthest from the entry goes first, so it
 			// finishes near the dock instead of crossing back at the end
-			if (ring && !P.ringNear && !left0.some((x) => x.part === curPart)) {
+			if (ring && !P.ringNear && !P.ringThrow && !left0.some((x) => x.part === curPart)) {
 				const mid = (x: Seg) => mul(add(x.a, x.b), 0.5),
 					far = (x: Seg) => len(sub(mid(x), entry));
 				let pi = left0[0].part,
