@@ -1149,7 +1149,16 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const covMax = Math.max(...rs.map((r) => r.stats.coverage));
 		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.02);
 		const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
-		return ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+		const b = ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+		// where the turning spaces can't reach most of the area, the area still gets cleared: Straight lanes
+		if (b.stats.coverage < 0.9) {
+			const ln = plan(area, entry, { ...opts, mode: 'lanes' }, dock);
+			if (!('error' in ln) && ln.stats.coverage > b.stats.coverage + 0.05) {
+				ln.warnings.unshift(`Turning spaces only reach ${Math.round(b.stats.coverage * 100)}% of this area, so it uses Straight lanes instead.`);
+				return ln;
+			}
+		}
+		return b;
 	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// the ideal reference keeps whichever is cheapest: split into parts, or one direction either way
@@ -2368,7 +2377,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (r2 > rIn * rIn) continue;
 				const k = j * F.nx + i;
 				if (!F.ins[k]) return false; // the circle must stay inside the area
-				if (r2 <= rClr * rClr && !isClear(F, k) && (snow += F.cell * F.cell) > (trident || rake ? 0 : SLIVER)) return false;
+				if (r2 <= rClr * rClr && !isClear(F, k) && (snow += F.cell * F.cell) > (trident ? 0 : SLIVER)) return false;
 			}
 		return true;
 	}
@@ -3163,7 +3172,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const nb = [1, -1].filter((sg) => {
 			const a = beside(sg, Math.min(rake ? 8 : 3, L - 0.2)),
 				b = beside(sg, rake ? Math.min(1, L - 0.2) : 0.2);
-			return (!side || sg === side) && inside(a, A) && inside(b, A) && !!freshRange([a, b]);
+			if (side && sg !== side) return false;
+			// ideal with turning spaces: the next lane may end short of this one (a slanted edge)
+			if (rake) {
+				for (let d = 0.5; d <= Math.min(8, L - 0.2); d += 0.5) {
+					const x = beside(sg, d),
+						y = beside(sg, Math.min(L - 0.2, d + 1));
+					if (inside(x, A) && inside(y, A) && freshRange([y, x])) return true;
+				}
+				return false;
+			}
+			return inside(a, A) && inside(b, A) && !!freshRange([a, b]);
 		});
 		if (!nb.length) {
 			return;
@@ -3920,7 +3939,23 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const parts = P.laneDir !== undefined ? [{ rings: Q, th: P.laneDir }] : splitParts(Q, s, hw, 2 * QUARTER + s);
 			parts.forEach((pt, pi) => {
 				const R = parts.length > 1 ? growPart(pt.rings, 0.15, Q) : pt.rings;
-				for (const line of laneSegs(R, pt.th, s, hw)) for (const [a, b] of line) segs.push({ a, b, d: avgD(a, b), part: pi });
+				// ideal with turning spaces, lanes along the way in: shift them so one starts right at the entry
+				let sh: Pt = [0, 0];
+				if (rake && Math.abs(Math.sin(pt.th - h0)) < 0.03) {
+					const nn = left(dir(pt.th)),
+						ve = dot2(entry, nn),
+						vs = laneSegs(R, pt.th, s, hw).flatMap((l) => l.map(([a]) => dot2(a, nn)));
+					if (vs.length) {
+						const v0 = vs.reduce((x, y) => (Math.abs(y - ve) < Math.abs(x - ve) ? y : x));
+						sh = mul(nn, ve - v0);
+					}
+				}
+				const Rs = R.map((r) => r.map((q) => sub(q, sh)));
+				for (const line of laneSegs(Rs, pt.th, s, hw)) for (const [a0, b0] of line) {
+					const a = add(a0, sh),
+						b = add(b0, sh);
+					segs.push({ a, b, d: avgD(a, b), part: pi });
+				}
 			});
 		}
 		if (redo)
@@ -4481,6 +4516,26 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				rakeLead = null;
 				// onto a lane where there's room to spin, nearest its start (the start itself is usually against
 				// the edge, with no room for the whole circle); from the entry, a gentle S-curve onto the lane
+				// the turning space: back along its own track to a spot with room, spin, straight across to the
+				// spot on the next lane, spin onto it (what the space was cleared for)
+				const backAcross = (Y: Pt, hd: number): { steps: Step[]; cost: number } | null => {
+					if (!lastPlow || lastPlow.length < 2 || len(sub(lastPlow[lastPlow.length - 1], p)) > 0.05) return null;
+					const tr = lastPlow.slice().reverse(),
+						Lt = Math.min(polyLen(tr), 12);
+					for (let d = 0; d <= Lt; d += 0.1) {
+						const X = pointAt(tr, d).p;
+						if (!spinIn(X) || !clearRun(X, Y)) continue;
+						const out: Step[] = [];
+						if (d > 0.05) out.push({ kind: 'reverse', pts: slice(tr, 0, d), label: 'Back up into the turning space' });
+						if (len(sub(Y, X)) > 0.05) {
+							out.push(mkPivot(X, angOf(sub(Y, X))));
+							out.push({ kind: 'transit', pts: [X, Y], label: 'Across the turning space' });
+						}
+						out.push(mkPivot(Y, hd));
+						return { steps: out, cost: costOf(out, h) };
+					}
+					return null;
+				};
 				const tryR = (o: (typeof opts)[number]) => {
 					const a0 = o.rev ? o.sg.b : o.sg.a,
 						b0 = o.rev ? o.sg.a : o.sg.b,
@@ -4509,7 +4564,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							if (fr && fr[1] - fr[0] > 1.0) break;
 						}
 						if (t > 0 && !spinIn(q)) continue;
-						const nv = navPlan(q, hd, 25);
+						const nv = navPlan(q, hd, 25) ?? (t > 0 ? backAcross(q, hd) : null);
 						if (nv) return { nv, a: q, lead: null };
 					}
 					return null;
