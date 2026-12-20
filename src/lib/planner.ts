@@ -1143,13 +1143,29 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const a = laneAngle({ outer: area.outer, holes: area.holes ?? [] }, P0.width - P0.overlap);
 		const cen = area.outer.reduce((t, q) => add(t, mul(q, 1 / area.outer.length)), [0, 0] as Pt);
 		const hIn = opts.entryHeading ?? (dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : angOf(sub(cen, entry)));
-		const rs = [hIn, a, a + Math.PI / 2].map((d) => planOne(area, entry, { ...opts, laneDir: d }, dock)).filter((r): r is PlanResult => !('error' in r));
+		// Keith: as few turning spaces as possible, so long lanes. Also the longest edge's direction, and
+		// the area split into parts, each with its own (long) direction
+		const o = area.outer;
+		let le = 0,
+			ld = a;
+		for (let i = 0; i < o.length; i++) {
+			const v = sub(o[(i + 1) % o.length], o[i]);
+			if (len(v) > le) {
+				le = len(v);
+				ld = angOf(v);
+			}
+		}
+		const dirs: (number | undefined)[] = [hIn, a, a + Math.PI / 2, ld, undefined];
+		const rs = dirs.map((d) => planOne(area, entry, { ...opts, laneDir: d }, dock)).filter((r): r is PlanResult => !('error' in r));
 		if (!rs.length) return planOne(area, entry, opts, dock);
 		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
+		// turning spaces made: one per lane end it turns at
+		const spaces = (r: PlanResult) => r.steps.filter((st) => st.kind === 'plow' && /^Lane \d/.test(st.label)).length;
 		const covMax = Math.max(...rs.map((r) => r.stats.coverage));
 		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.02);
 		const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
-		const b = ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
+		const ok2 = ok.filter((r) => r.stats.badSpin <= bMin + 1);
+		const b = ok2.reduce((x, y) => (spaces(y) < spaces(x) || (spaces(y) === spaces(x) && effort(y) < effort(x)) ? y : x));
 		return b;
 	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
