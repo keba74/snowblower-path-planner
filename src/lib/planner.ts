@@ -1150,14 +1150,6 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.02);
 		const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
 		const b = ok.filter((r) => r.stats.badSpin === bMin).reduce((x, y) => (effort(y) < effort(x) ? y : x));
-		// where the turning spaces can't reach most of the area, the area still gets cleared: Straight lanes
-		if (b.stats.coverage < 0.9) {
-			const ln = plan(area, entry, { ...opts, mode: 'lanes' }, dock);
-			if (!('error' in ln) && ln.stats.coverage > b.stats.coverage + 0.05) {
-				ln.warnings.unshift(`Turning spaces only reach ${Math.round(b.stats.coverage * 100)}% of this area, so it uses Straight lanes instead.`);
-				return ln;
-			}
-		}
 		return b;
 	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
@@ -3470,7 +3462,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** back to the dock: forwards to it, turn round there and back in (how the Yarbo docks) */
 	function dockIn() {
 		if (!dock) return;
-		if (endsAtHub && ringMode) return;
+		if (endsAtHub && (ringMode || rake)) return;
 		if ((!turnFirst && !ringMode) || len(sub(entry, dock)) < 1.2) {
 			move('reverse', [entry, dock], 'Back up to the dock');
 			return;
@@ -4315,11 +4307,153 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let k = 0,
 			curPart = -1;
 		let rakeIn = false;
+		let rakeForce: { sg: Seg; rev: boolean; a: Pt } | null = null;
+		let rakeCurve: Pt[] | null = null;
 		let rakeStub: { track: Pt[]; side: number; prev: { e: Pt; nl: Pt; side: number }; done: boolean } | null = null;
 		// Where the prongs can't make a turning space (curves too wide, or no room for them): back up a
 		// little and plow gentle S-curves over onto the next lanes, out to the edge, one after another, each
 		// backed out along its own track, until the ends of four tracks side by side give room to spin.
 		// Only curves the fresh-snow setting allows; nothing spins on snow.
+		// Keith's sketch: at the end of the lane, prongs that curve a quarter turn toward the next lane and run
+		// on sideways, one beside the other back from the end, until there's room to spin on this lane and on
+		// the next one, and the next lane is clear from there out to the edge. Then spin, across, spin, and
+		// plow the next lane back. Worked out in full first; nothing is plowed unless it all fits.
+		const rakeTurn = (track: Pt[], a1: Pt, b1: Pt): Pt | null => {
+			sync();
+			const L = polyLen(track),
+				E0 = pointAt(track, L),
+				u = dir(E0.h);
+			if (len(sub(E0.p, p)) > 0.1 || Math.abs(wrap(h - E0.h)) > 0.1) return null;
+			const u1 = mul(sub(b1, a1), 1 / (len(sub(b1, a1)) || 1)),
+				n1 = left(u1),
+				onNext = (q: Pt) => add(a1, mul(u1, dot2(sub(q, a1), u1))),
+				side = Math.sign(dot2(sub(a1, E0.p), left(u))) || 1,
+				nrm = mul(left(u), side),
+				rf = Math.max(0.3, P.fanRadius ?? 0.9);
+			void n1;
+			const roomOK = (q: Pt) => inside(q, A) && edgeDist(q) >= halfFoot + 0.03;
+			let dX = -1,
+				X: Pt = E0.p,
+				Y: Pt = E0.p;
+			for (let d = 0.3; d <= Math.min(6, L - 0.3); d += 0.1) {
+				const x = pointAt(track, L - d).p,
+					y = onNext(x);
+				if (dot2(sub(y, a1), u1) < 0 || dot2(sub(y, a1), u1) > len(sub(b1, a1)) - 0.3) continue;
+				if (roomOK(x) && roomOK(y)) {
+					dX = d;
+					X = x;
+					Y = y;
+					break;
+				}
+			}
+			if (dX < 0) return null;
+			// what must be clear: both spin circles, the way across, the next lane from Y out to its start
+			const need: number[] = [];
+			const addDisc = (q: Pt, rq: number) => {
+				const i0 = Math.floor((q[0] - rq - Ef.x0) / Ef.cell),
+					i1 = Math.floor((q[0] + rq - Ef.x0) / Ef.cell),
+					j0 = Math.floor((q[1] - rq - Ef.y0) / Ef.cell),
+					j1 = Math.floor((q[1] + rq - Ef.y0) / Ef.cell);
+				for (let j = j0; j <= j1; j++)
+					for (let i = i0; i <= i1; i++) {
+						if (i < 0 || j < 0 || i >= Ef.nx || j >= Ef.ny) continue;
+						const cx = Ef.x0 + (i + 0.5) * Ef.cell - q[0],
+							cy = Ef.y0 + (j + 0.5) * Ef.cell - q[1];
+						if (cx * cx + cy * cy > (rq - Ef.cell) ** 2) continue;
+						const k = j * Ef.nx + i;
+						if (Ef.ins[k] && !isClear(Ef, k)) need.push(k);
+					}
+			};
+			addDisc(X, halfFoot);
+			addDisc(Y, halfFoot);
+			for (let t = 0; t <= 1.0001; t += 0.1) addDisc(add(X, mul(sub(Y, X), t)), hw + 0.1);
+			const LY = dot2(sub(Y, a1), u1);
+			for (let t = 0; t <= LY; t += 0.1) addDisc(add(a1, mul(u1, t)), hw - 0.05);
+			const ctr = (k: number): Pt => [Ef.x0 + ((k % Ef.nx) + 0.5) * Ef.cell, Ef.y0 + (Math.floor(k / Ef.nx) + 0.5) * Ef.cell];
+			const needU = [...new Set(need)];
+			if (!needU.length) return Y;
+			// depth (back from the lane's end) and reach to the side that the prongs must cover
+			const dep = (q: Pt) => dot2(sub(E0.p, q), u),
+				lat = (q: Pt) => dot2(sub(q, E0.p), nrm);
+			const ds = needU.map((k) => dep(ctr(k))),
+				lmax = Math.max(...needU.map((k) => lat(ctr(k))));
+			const dmin = Math.min(...ds),
+				dmax = Math.max(...ds);
+			const prongs: { b: number; pts: Pt[] }[] = [];
+			const okPt = (q: Pt) => inside(q, A) && edgeDist(q) >= P.margin + hw - 0.05;
+			const st = P.fanStretch ?? 0;
+			for (let dl = dmax - hw + 0.05; dl >= dmin - hw - 0.05; dl -= 2 * hw - 0.08) {
+				const b = Math.max(0.05, dl + rf);
+				if (b > L - 0.2) return null;
+				const J = pointAt(track, L - b);
+				const ap = arc(J.p, J.h, side * Math.PI * 0.5, rf);
+				let cut = 1;
+				while (cut < ap.length && okPt(ap[cut])) cut++;
+				const pts = ap.slice(0, cut);
+				if (cut === ap.length) {
+					// on sideways until the need is covered, or to the edge if that's close
+					const e0 = ap[ap.length - 1];
+					let last = e0;
+					for (let e = 0.1; e < 12; e += 0.1) {
+						const q = add(e0, mul(nrm, e));
+						if (!okPt(q)) break;
+						last = q;
+						if (lat(q) >= lmax - hw + 0.08) {
+							// carry on to the edge when it's within the stretch distance
+							let q2 = q;
+							for (let x = 0.1; x <= st; x += 0.1) {
+								const q3 = add(q, mul(nrm, x));
+								if (!okPt(q3)) {
+									last = q2;
+									break;
+								}
+								q2 = q3;
+								if (x + 0.1 > st) last = q;
+							}
+							break;
+						}
+					}
+					if (len(sub(last, e0)) > 0.05) pts.push(last);
+				}
+				if (pts.length >= 2 && polyLen(pts) >= 0.3) prongs.push({ b, pts });
+			}
+			// everything needed is under a prong (a few slivers allowed): stamp them on trial, as plowing would
+			Ef.gen++;
+			for (const pr of prongs) stamp(Ef, pr.pts, hw, 1, true);
+			let miss = 0;
+			for (const k of needU) if (!isClear(Ef, k)) miss += Ef.cell * Ef.cell;
+			const fits = spinOK(Ef, X, halfFoot - Ef.cell, Infinity, SLIVER) && spinOK(Ef, Y, halfFoot - Ef.cell, Infinity, SLIVER);
+			Ef.gen++;
+			if (!fits) return null;
+			if (miss > 0.06) return null;
+			// plow them, nearest the end first, backing out of each along its own track
+			prongs.sort((x, y) => x.b - y.b);
+			let at = L;
+			for (const pr of prongs) {
+				if (!freshRange(pr.pts)) continue;
+				if (at > L - pr.b + 0.02) move('reverse', slice(track, L - pr.b, at).reverse(), 'Back up along the lane to the next prong');
+				else if (at < L - pr.b - 0.02) move('transit', slice(track, at, L - pr.b), 'Drive on over cleared ground');
+				sync();
+				plowR(pr.pts, 'Turning space: prong');
+				move('reverse', pr.pts.slice().reverse(), 'Back up along the prong just plowed');
+				sync();
+				at = L - pr.b;
+			}
+			// to the spin spot on this lane, spin, straight across, spin onto the next lane
+			if (at > L - dX + 0.02) move('reverse', slice(track, L - dX, at).reverse(), 'Back up into the turning space');
+			else if (at < L - dX - 0.02) move('transit', slice(track, at, L - dX), 'Drive on into the turning space');
+			sync();
+			const hd = angOf(u1);
+			const steps: Step[] = [];
+			if (len(sub(Y, X)) > 0.05) {
+				steps.push(mkPivot(X, angOf(sub(Y, X)), 'Spin in the turning space'));
+				steps.push({ kind: 'transit', pts: [X, Y], label: 'Across the turning space' });
+			}
+			steps.push(mkPivot(Y, hd, 'Spin onto the next lane'));
+			apply(steps);
+			sync();
+			return Y;
+		};
 		const stubPad = (track: Pt[], side: number) => {
 			const L = polyLen(track),
 				E = pointAt(track, L),
@@ -4372,11 +4506,101 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 				sync();
 				if (!plowR(pts, 'Turning space: gentle curve over to the next lane')) break;
+				rakeCurve = pts;
 				prevStub = pts;
 				prevD = D;
 				made++;
 			}
 			return made;
+		};
+		// lanes it has plowed, and lane ends it has already tried crossing back to
+		const rakeDone: Pt[][] = [],
+			rakeTried = new Set<string>();
+		// The lanes on the other side of where it started (or past a gap) can't be reached from the last
+		// lane: drive back over cleared ground to the end of a plowed lane that has one of them right
+		// beside it, and make the turning space there, as at any lane end
+		// boxed in at the end of a lane with snow on both sides and no turning space that fits: back
+		// along that lane, its own track, to the first spot with room to spin
+		const unstick = () => {
+			sync();
+			if (escape()) return;
+			// first out of a curve or prong it has just plowed, back onto the lane it came off
+			const cv = lastPlow && lastPlow.length >= 2 ? lastPlow : rakeCurve;
+			if (cv && len(sub(cv[cv.length - 1], p)) < 0.05 && Math.abs(wrap(angOf(sub(cv[cv.length - 1], cv[cv.length - 2])) - h)) < 0.15) {
+				move('reverse', cv.slice().reverse(), 'Back up along the curve just plowed');
+				sync();
+				if (escape()) return;
+			}
+			for (let i = rakeDone.length - 1; i >= Math.max(0, rakeDone.length - 3); i--) {
+				const T = rakeDone[i],
+					L = polyLen(T);
+				// where on this lane it is, facing along it
+				let at = -1;
+				for (let d = L; d >= 0; d -= 0.05) {
+					const P2 = pointAt(T, d);
+					if (len(sub(P2.p, p)) < 0.08 && Math.abs(wrap(P2.h - h)) < 0.1) {
+						at = d;
+						break;
+					}
+				}
+				if (at < 0) continue;
+				for (let d = at - 0.2; d >= 0; d -= 0.1) {
+					const q = pointAt(T, d).p;
+					if (spinIn(q)) {
+						move('reverse', slice(T, d, at).reverse(), 'Back up along the lane to room to turn');
+						sync();
+						return;
+					}
+				}
+			}
+		};
+		const crossBack = (): boolean => {
+			unstick();
+			const cs: { T: Pt[]; x: Seg; side: number; c: number }[] = [];
+			for (const L0 of rakeDone)
+				for (const T of [L0, L0.slice().reverse()]) {
+					const E = pointAt(T, polyLen(T)),
+						key = `${E.p[0].toFixed(2)},${E.p[1].toFixed(2)}`;
+					if (rakeTried.has(key)) continue;
+					// the nearest lane still to do on either side, up to four lanes over (prongs from here
+					// reach across the cleared lanes between)
+					const nl = left(dir(E.h));
+					for (const sd of [1, -1]) {
+						let bx: Seg | null = null,
+							bo = Infinity;
+						for (const x of left0) {
+							const ux = mul(sub(x.b, x.a), 1 / (len(sub(x.b, x.a)) || 1)),
+								o = dot2(sub(x.a, E.p), nl) * sd,
+								along = dot2(sub(E.p, x.a), ux);
+							if (o < 0.6 * s || o > 4.4 * s || Math.abs(dot2(ux, dir(E.h))) < 0.95) continue;
+							if (along < -3 || along > len(sub(x.b, x.a)) + 3) continue;
+							if (o < bo) {
+								bo = o;
+								bx = x;
+							}
+						}
+						if (bx) cs.push({ T, x: bx, side: sd, c: len(sub(E.p, p)) + 4 * bo });
+					}
+				}
+			cs.sort((u, v) => u.c - v.c);
+			for (const cnd of cs.slice(0, 24)) {
+				const E = pointAt(cnd.T, polyLen(cnd.T));
+				rakeTried.add(`${E.p[0].toFixed(2)},${E.p[1].toFixed(2)}`);
+				const nv = navPlan(E.p, E.h, 25);
+				if (!nv) continue;
+				apply(nv.steps);
+				sync();
+				const x = cnd.x,
+					rev = len(sub(x.b, E.p)) < len(sub(x.a, E.p));
+				const Y = rakeTurn(cnd.T, rev ? x.b : x.a, rev ? x.a : x.b);
+				if (Y) rakeForce = { sg: x, rev, a: Y };
+				else forkPad(cnd.T, true, cnd.side);
+				rakePrev = { e: E.p, nl: left(dir(E.h)), side: cnd.side };
+				rakeStub = { track: cnd.T, side: cnd.side, prev: rakePrev, done: false };
+				sync();
+				return true;
+			}
+			return false;
 		};
 		let rakePrev: { e: Pt; nl: Pt; side: number } | null = null;
 		let rakeNv: { steps: Step[]; cost: number } | null = null,
@@ -4400,7 +4624,29 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						side = Math.sign(o);
 					}
 				}
-				forkPad(lastLane, true, side);
+				// from the first lane, with lanes on both sides: the smaller side first. It ends that side at
+				// the edge, where there's room to turn, and crosses back once; the other way round it would
+				// end in the middle of the area with snow all round
+				if (rakeDone.length <= 1) {
+					const tot = [0, 0];
+					for (const x of left0) {
+						const o = dot2(sub(mul(add(x.a, x.b), 0.5), e), nl);
+						if (Math.abs(o) > 0.05) tot[o > 0 ? 0 : 1] += len(sub(x.b, x.a));
+					}
+					if (tot[0] > 0 && tot[1] > 0) side = tot[0] < tot[1] ? 1 : -1;
+				}
+				// the lane right beside, on that side, started from this end
+				rakeForce = null;
+				for (const x of left0) {
+					const m = mul(add(x.a, x.b), 0.5),
+						o = dot2(sub(m, e), nl);
+					if (Math.abs(o - side * s) > 0.6 * s) continue;
+					const rev = len(sub(x.b, e)) < len(sub(x.a, e));
+					const Y = rakeTurn(lastLane, rev ? x.b : x.a, rev ? x.a : x.b);
+					if (Y) rakeForce = { sg: x, rev, a: Y };
+					break;
+				}
+				if (!rakeForce) forkPad(lastLane, true, side);
 				rakePrev = { e, nl, side };
 				rakeStub = { track: lastLane, side, prev: rakePrev, done: false };
 				lastLane = null;
@@ -4570,6 +4816,11 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					return null;
 				};
 				opts.sort((x, y) => x.c - y.c);
+				if (rakeForce) {
+					best = { sg: rakeForce.sg, rev: rakeForce.rev, c: 0 };
+					rakeNv = { steps: [], cost: 0 };
+					rakeA = rakeForce.a;
+				}
 				// back and forth: the lane right beside the last one first
 				const adj = rakePrev
 					? opts.filter((o) => {
@@ -4579,8 +4830,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						})
 					: [];
 				rakePrev = null;
-				let bc = Infinity;
-				for (const o of adj.length ? adj : opts.slice(0, 8)) {
+				let bc = rakeForce ? -1 : Infinity;
+				rakeForce = null;
+				if (bc === Infinity) for (const o of adj.length ? adj : opts.slice(0, 8)) {
 					const r = tryR(o);
 					if (r && r.nv.cost < bc) {
 						bc = r.nv.cost;
@@ -4590,7 +4842,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						rakeLead = r.lead;
 					}
 				}
-				if (!rakeNv && adj.length)
+				if (!rakeNv && adj.length && bc === Infinity)
 					for (const o of opts.slice(0, 8)) {
 						const r = tryR(o);
 						if (r && r.nv.cost < bc) {
@@ -4634,6 +4886,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							continue;
 						}
 					}
+					if (crossBack()) continue;
 					warnings.push(`${left0.length} of the lanes can't be reached without a 90° turn on snow (no turning space fits), so they are left out.`);
 					break;
 				}
@@ -4669,6 +4922,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				const line = rakeLead ? [...rakeLead, bb] : [a, bb];
 				const pl = plowR(line, `Lane ${++k}`);
 				lastLane = pl ? line : null;
+				if (pl) rakeDone.push(line);
 			} else if (ring) {
 				plowR([a, bb], `Lane ${++k}`);
 				// a corner right beside where the lane ended: plow it now, not on a long drive back later
@@ -4740,7 +4994,33 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 			} else moveR(entry, h0);
 		} else if (rake && !redo) {
-			moveR(entry, h0);
+			// a spot near the entry with room to spin: the turning pad for the run on to other areas
+			unstick();
+			const cs: { q: Pt; d: number }[] = [];
+			for (let k = 0; k < Ef.ins.length; k += 2) {
+				if (!Ef.ins[k] || !isClear(Ef, k)) continue;
+				const q: Pt = [Ef.x0 + ((k % Ef.nx) + 0.5) * Ef.cell, Ef.y0 + (Math.floor(k / Ef.nx) + 0.5) * Ef.cell];
+				const d = len(sub(q, entry));
+				if (d < 8) cs.push({ q, d });
+			}
+			cs.sort((x, y) => x.d - y.d);
+			let Hp: Pt | null = null;
+			// (with a little room to spare: the run on to the next area checks the full circle)
+			for (const c of cs)
+				if (spinOK(Ef, c.q, halfFoot + Ef.cell, Infinity, 0) && spinIn(c.q)) {
+					Hp = c.q;
+					break;
+				}
+			if (Hp && navPlan(Hp, angOf(sub(entry, Hp)), 25)) {
+				moveR(Hp, angOf(sub(entry, Hp)));
+				hub = Hp;
+				hubD = 0;
+				if (P.stayAtHub) endsAtHub = true;
+				else if (len(sub(entry, Hp)) > 0.05) {
+					move('transit', [Hp, entry], 'Drive out to the entry');
+					sync();
+				}
+			} else moveR(entry, h0);
 		} else goTo(entry, h0);
 	}
 
@@ -6038,7 +6318,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
-	if (ideal && !ringMode) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
+	if (ideal && !ringMode && !rake) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
 	else if (badSpin) warnings.push(`${badSpin} spins happen where the ground isn't fully cleared yet (red circles).`);
 
 	const plowN = seq.filter((x) => x.kind === 'plow').length;
