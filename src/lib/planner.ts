@@ -1128,7 +1128,8 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const all = [...(best ? [best] : []), ...others];
 		if (!all.length) return planOne(area, entry, opts, dock);
 		const b = pick(all);
-		if (b !== best) b.warnings.unshift(`The edge ring costs more here (or doesn't fit), so this area uses ${b === lanesR ? 'Straight lanes' : 'Trident turns'} instead.`);
+		const why = !best || best.stats.coverage < 0.9 || best.stats.badSpin > 0 ? `doesn't fit here${(opts.ringRadius ?? 0) > 2.2 ? ' with corners this wide (try a smaller Edge ring corner curve)' : ''}` : 'costs more here';
+		if (b !== best) b.warnings.unshift(`The edge ring ${why}, so this area uses ${b === lanesR ? 'Straight lanes' : 'Trident turns'} instead.`);
 		return b;
 	}
 	if (opts.mode === 'ideal' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
