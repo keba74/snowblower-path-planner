@@ -27,8 +27,8 @@ export interface Params {
 	zoneAccess: 'lane' | 'own';
 	allow90: boolean;
 	padAlways?: boolean;
-	fanStretch?: number;
-	fanRadius?: number; // ft, Ideal with turning spaces: the fans' own curve // ft, prongs that stop this close to the edge go on to it
+	fanStretch?: number; // ft, prongs that stop this close to the edge go on to it
+	fanRadius?: number; // ft, Ideal with turning spaces: the fans' own curve
 	/** turn in a trident rather than back down a path (Keith's rule, on unless unticked) */
 	turnFirst?: boolean;
 	spine?: boolean;
