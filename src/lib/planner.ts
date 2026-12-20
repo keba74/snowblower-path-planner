@@ -86,6 +86,8 @@ export interface PlanOptions {
 	ringRadius?: number;
 	/** trident turns: make a trident at every lane end that needs one, even where backing out is cheaper */
 	padAlways?: boolean;
+	/** turning-space prongs that stop within this of the edge go on to it (m) */
+	fanStretch?: number;
 	/** Keith's rule: at the end of a pass with snow both sides, carve a trident (spin hole) and turn,
 	 *  rather than back down the whole pass; back out only where no trident fits. Default on. */
 	turnFirst?: boolean;
@@ -3131,7 +3133,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	 * same to the other side and a little further back, until there is room to spin. Only when backing
 	 * out would cost more than the fork is likely to.
 	 */
-	function forkPad(track: Pt[], force = false) {
+	function forkPad(track: Pt[], force = false, side = 0) {
 		const L = polyLen(track);
 		if (L < 1.5) return;
 		const room = () => {
@@ -3155,9 +3157,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			return add(t.p, mul(left(dir(t.h)), sg * s));
 		};
 		const nb = [1, -1].filter((sg) => {
-			const a = beside(sg, Math.min(3, L - 0.2)),
+			const a = beside(sg, Math.min(rake ? 8 : 3, L - 0.2)),
 				b = beside(sg, rake ? Math.min(1, L - 0.2) : 0.2);
-			return inside(a, A) && inside(b, A) && !!freshRange([a, b]);
+			return (!side || sg === side) && inside(a, A) && inside(b, A) && !!freshRange([a, b]);
 		});
 		if (!nb.length) {
 			return;
@@ -3180,7 +3182,22 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						const full = arc(J.p, J.h, sg * Math.PI * 0.5, rr);
 						let cut = 1;
 						while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M && Math.abs(dot2(sub(full[cut - 1], J.p), nJ)) < reach) cut++;
-						const ap = full.slice(0, cut);
+						let ap = full.slice(0, cut);
+						// Keith: a prong that stops close to the edge goes on to it, so no strip of snow is left
+						// between them (within the distance set; on along its last heading past a quarter turn)
+						const st = rake ? (P.fanStretch ?? 0) : 0;
+						if (st > 0 && ap.length >= 2) {
+							const xt = full.slice();
+							const hE = angOf(sub(full[full.length - 1], full[full.length - 2]));
+							for (let e = 0.15; e <= st + 1e-9; e += 0.15) xt.push(add(full[full.length - 1], mul(dir(hE), e)));
+							let c2 = cut,
+								ex = 0;
+							while (c2 < xt.length && inside(xt[c2], A) && edgeDist(xt[c2]) >= M && ex <= st) {
+								ex += len(sub(xt[c2], xt[c2 - 1]));
+								c2++;
+							}
+							if (c2 > cut && ex <= st && (c2 >= xt.length ? false : !inside(xt[c2], A) || edgeDist(xt[c2]) < M)) ap = xt.slice(0, c2);
+						}
 						if (ap.length >= 2 && polyLen(ap) >= 0.4) out.push({ b, ap });
 					}
 			}
@@ -3236,6 +3253,16 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					const qs: [Pt, number][] = [];
 					for (let t = 0; t <= 1.0001; t += 0.1) qs.push([add(T, mul(sub(C, T), t)), hw + 0.15]);
 					for (const c of Cs) qs.push([c, halfFoot]);
+					// ideal with turning spaces: the next lane from its spin circle on out to the edge too, so it can
+					// be joined there with nothing left behind it
+					if (rake) {
+						const u = dir(pointAt(track, L).h);
+						for (let t = 0.2; t < 12; t += 0.2) {
+							const q = add(Cs[0], mul(u, t));
+							if (!inside(q, A) || edgeDist(q) < P.margin + hw - 0.05) break;
+							qs.push([q, hw + 0.05]);
+						}
+					}
 					for (const [q, rq] of qs) {
 						const i0 = Math.floor((q[0] - rq - Ef.x0) / Ef.cell),
 							i1 = Math.floor((q[0] + rq - Ef.x0) / Ef.cell),
@@ -4220,6 +4247,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let lastLane: Pt[] | null = null;
 		let k = 0,
 			curPart = -1;
+		let rakeIn = false;
+		let rakePrev: { e: Pt; nl: Pt; side: number } | null = null;
 		let rakeNv: { steps: Step[]; cost: number } | null = null,
 			rakeA: Pt | null = null,
 			rakeLead: Pt[] | null = null;
@@ -4227,7 +4256,22 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// Ideal with turning spaces: the turning space at the end of the lane just plowed first, on the
 			// side of the next lane
 			if (rake && !redo && lastLane) {
-				forkPad(lastLane, true);
+				// toward the lanes still to do: the side of the nearest one
+				const e = lastLane[lastLane.length - 1],
+					nl = left(dir(angOf(sub(e, lastLane[lastLane.length - 2]))));
+				let side = 0,
+					bd = Infinity;
+				for (const x of left0) {
+					const m = mul(add(x.a, x.b), 0.5),
+						o = dot2(sub(m, e), nl),
+						dd = Math.abs(o) + 0.2 * len(sub(m, e));
+					if (Math.abs(o) > 0.05 && dd < bd) {
+						bd = dd;
+						side = Math.sign(o);
+					}
+				}
+				forkPad(lastLane, true, side);
+				rakePrev = { e, nl, side };
 				lastLane = null;
 				sync();
 			}
@@ -4361,8 +4405,13 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							if (ap.every((q) => inside(q, A))) return { nv: { steps: [], cost: 0 }, a: a0, lead: ap };
 						}
 					}
-					for (let t = 0; t <= Math.min(PAD_BACK + 1.5, Ln - 0.3); t += 0.1) {
+					for (let t = 0; t <= Ln - 0.3; t += 0.1) {
 						const q = add(a0, mul(u, t));
+						// joined partway only where the lane before that is already cleared
+						if (t > 0.3) {
+							const fr = freshRange([a0, q]);
+							if (fr && fr[1] - fr[0] > 1.0) break;
+						}
 						if (t > 0 && !spinIn(q)) continue;
 						const nv = navPlan(q, hd, 25);
 						if (nv) return { nv, a: q, lead: null };
@@ -4370,8 +4419,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					return null;
 				};
 				opts.sort((x, y) => x.c - y.c);
+				// back and forth: the lane right beside the last one first
+				const adj = rakePrev
+					? opts.filter((o) => {
+							const m = mul(add(o.sg.a, o.sg.b), 0.5),
+								off = dot2(sub(m, rakePrev!.e), rakePrev!.nl);
+							return Math.abs(off - rakePrev!.side * s) < 0.6 * s;
+						})
+					: [];
+				rakePrev = null;
 				let bc = Infinity;
-				for (const o of opts.slice(0, 8)) {
+				for (const o of adj.length ? adj : opts.slice(0, 8)) {
 					const r = tryR(o);
 					if (r && r.nv.cost < bc) {
 						bc = r.nv.cost;
@@ -4381,6 +4439,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						rakeLead = r.lead;
 					}
 				}
+				if (!rakeNv && adj.length)
+					for (const o of opts.slice(0, 8)) {
+						const r = tryR(o);
+						if (r && r.nv.cost < bc) {
+							bc = r.nv.cost;
+							best = o;
+							rakeNv = r.nv;
+							rakeA = r.a;
+							rakeLead = r.lead;
+						}
+					}
 				if (!rakeNv)
 					for (const o of opts.slice(8)) {
 						const r = tryR(o);
@@ -4392,6 +4461,23 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 							break;
 						}
 					}
+				// Keith: no 90° turns on snow in this pattern at all. From the entry, plow straight in and make a
+				// turning space at the end of that; anywhere else, leave the lanes it can't reach and say so
+				if (!rakeNv) {
+					if (k === 0 && !rakeIn) {
+						rakeIn = true;
+						const u = dir(h);
+						let t = 0;
+						while (t < 60 && inside(add(p, mul(u, t + 0.1)), A) && edgeDist(add(p, mul(u, t + 0.1))) >= P.margin + hw - 0.02) t += 0.1;
+						if (t > 1.5) {
+							const line = [p, add(p, mul(u, t))];
+							if (plowR(line, 'Straight in from the entry')) lastLane = line;
+							continue;
+						}
+					}
+					warnings.push(`${left0.length} of the lanes can't be reached without a 90° turn on snow (no turning space fits), so they are left out.`);
+					break;
+				}
 			}
 			const { sg, rev } = best!;
 			if (ring) ringOrderOut.push(rev ? -(segs.indexOf(sg) + 1) : segs.indexOf(sg) + 1);
@@ -4404,7 +4490,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (rakeNv) {
 					if (rakeA) a = rakeA;
 					apply(rakeNv.steps);
-				} else goTo(a, angOf(sub(b, a)));
+				}
 				sync();
 			} else if (nvPick) {
 				apply(nvPick.steps);

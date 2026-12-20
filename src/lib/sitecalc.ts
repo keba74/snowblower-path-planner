@@ -27,6 +27,7 @@ export function optsOf(p: Params): Partial<PlanOptions> {
 		spinFallback: p.spinFallback,
 		allow90: p.allow90 ?? false,
 		padAlways: p.padAlways ?? false,
+		fanStretch: (p.fanStretch ?? 3) * FT,
 		turnFirst: p.turnFirst ?? true,
 		spine: p.spine ?? true,
 		edgeLaps: p.edgeLaps ?? 0,
@@ -44,7 +45,7 @@ export function optSigOf(S: SiteState): string {
 		S.paths.map((x) => x.pts),
 		S.dock,
 		runIdsOf(S),
-		[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius, p.turnFirst ?? true, p.ringRadius ?? 5]
+		[p.overlap, p.radius, p.pad, p.ribAngle, p.margin, p.throwDist, p.extra, p.spinFallback, p.edgeLaps, p.allow90, p.zoneRadius, p.turnFirst ?? true, p.ringRadius ?? 5, p.fanStretch ?? 3]
 	]);
 }
 
