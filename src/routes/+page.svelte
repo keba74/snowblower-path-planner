@@ -1220,7 +1220,7 @@
 				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>
 			</button>
 			<button role="radio" aria-checked={p.mode === 'rake'} class:on={p.mode === 'rake'} onclick={() => setParam('mode', 'rake')}>
-				<b>Ideal with turning spaces (experiment)</b><span>Your sketch: the Ideal's back-and-forth lanes, but instead of the 90° turns, at the end of each lane it plows a few short curved prongs toward the next lane to make a small turning space, spins there on cleared ground and plows the next lane back. No spine, no corridors. Spins on snow show red.</span>
+				<b>Ideal with turning spaces (experiment)</b><span>Your sketch: the Ideal's back-and-forth lanes, but instead of the 90° turns, at the end of each lane it plows a few short curved prongs toward the next lane to make a small turning space, spins there on cleared ground and plows the next lane back. No spine, no corridors, and no edge laps (the lanes and fans go right to the edges). Spins on snow show red.</span>
 			</button>
 		</div>
 		<label class="check"

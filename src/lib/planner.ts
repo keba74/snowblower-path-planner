@@ -1253,7 +1253,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// ----- edge laps: leave a band along every edge for laps at the end, inside to outside -----
 	const rings0 = shapeRings(A.outer, A.holes);
 	const area0 = ringsArea(rings0);
-	let nLaps = Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
+	// (not in Ideal with turning spaces: its lanes and fans go right to the edges, so there's nothing left for laps)
+	let nLaps = rake ? 0 : Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
 	// fewer laps where the band would take most of the area
 	while (nLaps > 0 && ringsArea(inset(rings0, P.margin + nLaps * s)) < 0.2 * area0) nLaps--;
 	// The edge laps follow the edges round sharp corners, turning up to 90° on the spot: by then
