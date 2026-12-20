@@ -3172,14 +3172,41 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		// side by side, d back from the end (further back where the end is against an edge). Pick prongs
 		// that clear the most of the snow in there for the driving they take, until it is all clear.
 		type Prong = { b: number; ap: Pt[] };
+		// Keith: at an edge the prongs turn until they run along it, at its angle, instead of a fixed
+		// quarter turn (ideal with turning spaces)
+		const endP = pointAt(track, L);
+		let edgeH: number | null = null;
+		if (rake) {
+			let bd = Infinity;
+			for (const [ea, eb] of edgeSegs) {
+				const e = sub(eb, ea),
+					L2 = e[0] * e[0] + e[1] * e[1] || 1e-12,
+					t = Math.max(0, Math.min(1, dot2(sub(endP.p, ea), e) / L2)),
+					dd = len(sub(endP.p, add(ea, mul(e, t))));
+				if (dd < bd) {
+					bd = dd;
+					edgeH = angOf(e);
+				}
+			}
+			if (bd > 3) edgeH = null;
+		}
+		const turnTo = (sg: number) => {
+			if (edgeH === null) return sg * Math.PI * 0.5;
+			// the edge's direction that leads off to this side
+			const nJ = left(dir(endP.h)),
+				hT = dot2(dir(edgeH), nJ) * sg >= 0 ? edgeH : edgeH + Math.PI,
+				th = wrap(hT - endP.h);
+			return Math.sign(th) === sg && Math.abs(th) > 0.35 && Math.abs(th) < 2.6 ? th : sg * Math.PI * 0.5;
+		};
 		const prongs = (sg: number): Prong[] => {
 			const out: Prong[] = [];
+			const th = turnTo(sg);
 			for (let b = 0.3; b <= Math.min(rake ? 9 : 5, L - 0.3); b += 0.3) {
 				const J = pointAt(track, L - b),
 					nJ = left(dir(J.h));
 				for (const rr of [Rf, Rf * 1.6, Rf * 2.5])
 					for (const reach of [0.5, 0.8, 1.1, 1.4]) {
-						const full = arc(J.p, J.h, sg * Math.PI * 0.5, rr);
+						const full = arc(J.p, J.h, th, rr);
 						let cut = 1;
 						while (cut < full.length && inside(full[cut], A) && edgeDist(full[cut]) >= M && Math.abs(dot2(sub(full[cut - 1], J.p), nJ)) < reach) cut++;
 						let ap = full.slice(0, cut);
