@@ -64,7 +64,7 @@
 	type Slider = { k: keyof Params; label: string; unit: string; min: number; max: number; step: number; note?: string; modes?: string[] };
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
-		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners', 'trident'], note: 'Fewest spin zones: used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
+		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners', 'trident', 'rake'], note: 'Fewest spin zones, Trident turns and Ideal with turning spaces: used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
 		{ k: 'ringRadius', label: 'Edge ring corner curve', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['ring', 'blocks'], note: 'Edge ring first and boundary laps follow the edge, but where it turns tighter than this the laps round the corner off at this radius. Bigger is safer but leaves more snow in tight corners, and narrow parts may not fit a ring at all.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
 		{ k: 'pad', label: 'Turning pad rib length', unit: 'ft', min: 1, max: 15, step: 0.5, modes: ['curves', 'spin', 'lanes', 'zones', 'twostep'], note: 'Short gentle ribs off the entry spine, out and back, until there is room to spin.' },
@@ -416,6 +416,7 @@
 		{ k: 'twostep', label: 'Two-step' },
 		{ k: 'corners', label: 'Fewest spin zones' },
 		{ k: 'trident', label: 'Trident turns (experiment)' },
+		{ k: 'rake', label: 'Ideal with turning spaces (experiment)' },
 		{ k: 'ring', label: 'Edge ring first' },
 		{ k: 'blocks', label: 'My blocks' },
 		{ k: 'free', label: 'Learned planner (experiment)' },
@@ -1216,6 +1217,9 @@
 			<button role="radio" aria-checked={p.mode === 'trident'} class:on={p.mode === 'trident'} onclick={() => setParam('mode', 'trident')}>
 				<b>Trident turns (experiment)</b><span>Back-and-forth lanes like the ideal. At the end of each lane, instead of spinning on snow, it plows a few short curved prongs (a trident) to make room to turn into the next lane, then plows that lane back.</span>
 			</button>
+			<button role="radio" aria-checked={p.mode === 'rake'} class:on={p.mode === 'rake'} onclick={() => setParam('mode', 'rake')}>
+				<b>Ideal with turning spaces (experiment)</b><span>Your sketch: the Ideal's back-and-forth lanes, but instead of the 90° turns, at the end of each lane it plows a few short curved prongs toward the next lane to make a small turning space, spins there on cleared ground and plows the next lane back. No spine, no corridors. Spins on snow show red.</span>
+			</button>
 		</div>
 		<label class="check"
 			><input type="checkbox" checked={p.turnFirst ?? true} onchange={(e) => setParam('turnFirst', (e.currentTarget as HTMLInputElement).checked)} /> Turn in a trident instead of backing down a path (backs up only where no trident fits; not the Ideal)</label
@@ -1234,7 +1238,7 @@
 			<label class="check"><input type="checkbox" bind:checked={showAreas} onchange={showZoneAreas} /> Show the spin zones and corridors (shaded green), also in Play</label>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
-		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'rake' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{/if}
 		{#if p.mode === 'curves'}
 			<label class="check"
