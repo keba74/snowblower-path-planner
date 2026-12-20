@@ -88,6 +88,8 @@ export interface PlanOptions {
 	padAlways?: boolean;
 	/** turning-space prongs that stop within this of the edge go on to it (m) */
 	fanStretch?: number;
+	/** ideal with turning spaces: the fans' curve radius (m), separate from the curve limits */
+	fanRadius?: number;
 	/** Keith's rule: at the end of a pass with snow both sides, carve a trident (spin hole) and turn,
 	 *  rather than back down the whole pass; back out only where no trident fits. Default on. */
 	turnFirst?: boolean;
@@ -2365,7 +2367,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (r2 > rIn * rIn) continue;
 				const k = j * F.nx + i;
 				if (!F.ins[k]) return false; // the circle must stay inside the area
-				if (r2 <= rClr * rClr && !isClear(F, k) && (snow += F.cell * F.cell) > (trident ? 0 : SLIVER)) return false;
+				if (r2 <= rClr * rClr && !isClear(F, k) && (snow += F.cell * F.cell) > (trident || rake ? 0 : SLIVER)) return false;
 			}
 		return true;
 	}
@@ -3148,7 +3150,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (!trident && !rake && backCost < FORK_MIN) {
 			return;
 		}
-		const Rf = Math.min(R, P.zoneRadius ?? R);
+		// ideal with turning spaces: the fans have their own curve (Keith), not the curve limits
+		const Rf = rake ? Math.max(0.3, P.fanRadius ?? 1.5) : Math.min(R, P.zoneRadius ?? R);
 		const tip = pointAt(track, L);
 		// The fork only pays when it is where the next run starts: the lane beside this one, plowed back
 		// from the fork. Otherwise it would have to drive back over this run anyway.
@@ -3196,7 +3199,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			const nJ = left(dir(endP.h)),
 				hT = dot2(dir(edgeH), nJ) * sg >= 0 ? edgeH : edgeH + Math.PI,
 				th = wrap(hT - endP.h);
-			return Math.sign(th) === sg && Math.abs(th) > 0.35 && Math.abs(th) < 2.6 ? th : sg * Math.PI * 0.5;
+			// a quarter turn, like the 90° turn it stands for, unless the edge turns further than that
+			return Math.sign(th) === sg && Math.abs(th) > Math.PI * 0.5 && Math.abs(th) < 2.6 ? th : sg * Math.PI * 0.5;
 		};
 		const prongs = (sg: number): Prong[] => {
 			const out: Prong[] = [];

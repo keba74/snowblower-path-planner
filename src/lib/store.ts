@@ -27,7 +27,8 @@ export interface Params {
 	zoneAccess: 'lane' | 'own';
 	allow90: boolean;
 	padAlways?: boolean;
-	fanStretch?: number; // ft, prongs that stop this close to the edge go on to it
+	fanStretch?: number;
+	fanRadius?: number; // ft, Ideal with turning spaces: the fans' own curve // ft, prongs that stop this close to the edge go on to it
 	/** turn in a trident rather than back down a path (Keith's rule, on unless unticked) */
 	turnFirst?: boolean;
 	spine?: boolean;
@@ -89,7 +90,7 @@ export interface SavedSite {
 	data: SiteState;
 }
 
-export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0, zoneAccess: 'lane', allow90: false, zoneRadius: 10, ringRadius: 5, fanStretch: 3 };
+export const PDEF: Params = { mode: 'curves', overlap: 3, radius: 10, pad: 6, ribAngle: 45, margin: 4, throwDist: 20, extra: 40, spinFallback: true, edgeLaps: 0, zoneAccess: 'lane', allow90: false, zoneRadius: 10, ringRadius: 5, fanStretch: 3, fanRadius: 3 };
 
 // Keys kept from the first versions so earlier saves still load.
 const KEY = 'yarbo-path-sites-v1';
