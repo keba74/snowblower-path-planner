@@ -4275,6 +4275,69 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let k = 0,
 			curPart = -1;
 		let rakeIn = false;
+		let rakeStub: { track: Pt[]; side: number; prev: { e: Pt; nl: Pt; side: number }; done: boolean } | null = null;
+		// Where the prongs can't make a turning space (curves too wide, or no room for them): back up a
+		// little and plow gentle S-curves over onto the next lanes, out to the edge, one after another, each
+		// backed out along its own track, until the ends of four tracks side by side give room to spin.
+		// Only curves the fresh-snow setting allows; nothing spins on snow.
+		const stubPad = (track: Pt[], side: number) => {
+			const L = polyLen(track),
+				E = pointAt(track, L),
+				u = dir(E.h),
+				nl = mul(left(u), side);
+			const okPt = (q: Pt) => inside(q, A) && edgeDist(q) >= P.margin + hw - 0.05;
+			let prevStub: Pt[] | null = null,
+				prevD = 0,
+				made = 0;
+			// outermost first, so it ends on the track next to its own lane, where the circle fits (the lane
+			// before, on the other side, is cleared already)
+			for (const j of [3, 2, 1]) {
+				const off = j * s,
+					Ls = Math.PI * Math.sqrt((off * R) / 2);
+				// start it far enough back that a straight stretch long enough to spin on is left before the
+				// edge (further back where the edge is slanted)
+				let pts: Pt[] | null = null,
+					D = 0;
+				for (let ex = 0; ex <= 8 && !pts; ex += 0.5) {
+					D = Ls + 2 * halfFoot + 0.3 + ex;
+					if (D > L - 0.2) break;
+					const S0 = pointAt(track, L - D).p,
+						c: Pt[] = [];
+					for (let x = 0; x <= Ls + 1e-9; x += 0.15) c.push(add(add(S0, mul(u, x)), mul(nl, (off * (1 - Math.cos((Math.PI * x) / Ls))) / 2)));
+					if (!c.every(okPt)) continue;
+					let q = c[c.length - 1];
+					for (let e = 0.1; e < 40; e += 0.1) {
+						const q2 = add(c[c.length - 1], mul(u, e));
+						if (!okPt(q2)) break;
+						q = q2;
+					}
+					if (len(sub(q, c[c.length - 1])) < 2 * halfFoot) continue;
+					c.push(q);
+					pts = c;
+				}
+				if (!pts) continue;
+				// back along its own tracks to where this S-curve starts
+				sync();
+				if (prevStub) {
+					move('reverse', prevStub.slice().reverse(), 'Back up along the curve just plowed');
+					if (D > prevD + 0.02) move('reverse', slice(track, L - D, L - prevD).reverse(), 'Back up a little to make a turning space');
+					else if (D < prevD - 0.02) move('transit', slice(track, L - prevD, L - D), 'Drive on over cleared ground');
+				} else {
+					// from wherever it is on the lane's track
+					const a0 = track[track.length - 2],
+						dp = Math.max(0, Math.min(L, L - len(sub(E.p, p)) * Math.sign(dot2(sub(E.p, p), u) || 1)));
+					if (len(sub(pointAt(track, dp).p, p)) > 0.1 || Math.abs(wrap(h - E.h)) > 0.1 || !a0) break;
+					if (dp > L - D + 0.02) move('reverse', slice(track, L - D, dp).reverse(), 'Back up a little to make a turning space');
+					else if (dp < L - D - 0.02) move('transit', slice(track, dp, L - D), 'Drive on over cleared ground');
+				}
+				sync();
+				if (!plowR(pts, 'Turning space: gentle curve over to the next lane')) break;
+				prevStub = pts;
+				prevD = D;
+				made++;
+			}
+			return made;
+		};
 		let rakePrev: { e: Pt; nl: Pt; side: number } | null = null;
 		let rakeNv: { steps: Step[]; cost: number } | null = null,
 			rakeA: Pt | null = null,
@@ -4299,6 +4362,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				}
 				forkPad(lastLane, true, side);
 				rakePrev = { e, nl, side };
+				rakeStub = { track: lastLane, side, prev: rakePrev, done: false };
 				lastLane = null;
 				sync();
 			}
@@ -4491,6 +4555,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				// Keith: no 90° turns on snow in this pattern at all. From the entry, plow straight in and make a
 				// turning space at the end of that; anywhere else, leave the lanes it can't reach and say so
 				if (!rakeNv) {
+					if (rakeStub && !rakeStub.done && rakeStub.side) {
+						rakeStub.done = true;
+						sync();
+						if (stubPad(rakeStub.track, rakeStub.side) > 0) {
+							rakePrev = rakeStub.prev;
+							continue;
+						}
+					}
 					if (k === 0 && !rakeIn) {
 						rakeIn = true;
 						const u = dir(h);
