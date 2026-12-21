@@ -11,7 +11,7 @@
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
-import { splitParts, laneSegs, growPart, corridorPlan, type CorridorPlan } from './cells';
+import { splitParts, cornerSplits, laneSegs, growPart, corridorPlan, type CorridorPlan, type Part } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
 export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring' | 'blocks' | 'rake';
@@ -63,6 +63,8 @@ export interface PlanOptions {
 	allow90?: boolean;
 	/** Straight lanes: lane direction to use (otherwise both of the best direction and the one across it are tried). */
 	laneDir?: number;
+	/** Ideal with turning spaces: the area cut into these parts, each with its own lane direction */
+	rakeParts?: Part[];
 	/** set on the retries with a smaller curve radius in a small area */
 	noShrink?: boolean;
 	/** Heading on arrival at the entry, when the machine comes in along a pathway. */
@@ -1157,12 +1159,40 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 		const dirs: (number | undefined)[] = [hIn, a, a + Math.PI / 2, ld, undefined];
 		const rs = dirs.map((d) => planOne(area, entry, { ...opts, laneDir: d }, dock)).filter((r): r is PlanResult => !('error' in r));
+		// Keith: split an L in two at its inside corner, each part its own long way; the part the entry is
+		// in may also run along the way in, so the first lane starts at the entry
+		const sp = P0.width - P0.overlap;
+		const css = cornerSplits([area.outer, ...(area.holes ?? [])], sp, P0.width / 2, 20, [hIn]);
+		const along = css.filter((c) => Math.abs(Math.sin(c.cut - hIn)) < 0.01).slice(0, 2);
+		const dE = (pt: Part) => {
+			let m = Infinity;
+			for (const r of pt.rings)
+				for (let i = 0; i < r.length; i++) {
+					const a0 = r[i],
+						e = sub(r[(i + 1) % r.length], a0),
+						t = Math.max(0, Math.min(1, ((entry[0] - a0[0]) * e[0] + (entry[1] - a0[1]) * e[1]) / (e[0] * e[0] + e[1] * e[1] || 1)));
+					m = Math.min(m, len(sub(entry, add(a0, mul(e, t)))));
+				}
+			return m;
+		};
+		// (a hair off the way in, either side: which lane lines up with the entry decides a lot)
+		const jit = [0.3, -0.3, 0.7].map((d) => (d * Math.PI) / 180);
+		for (const cs of [...along, ...css.filter((c) => !along.includes(c)).slice(0, 1)]) {
+			const ie = dE(cs.parts[0]) <= dE(cs.parts[1]) ? 0 : 1;
+			const variants: Part[][] = along.includes(cs) ? [] : [cs.parts];
+			for (const d of along.includes(cs) ? jit : jit.slice(0, 1)) variants.push(cs.parts.map((pt, i) => (i === ie ? { ...pt, th: hIn + d } : pt)));
+			for (const v of variants) {
+				const r = planOne(area, entry, { ...opts, laneDir: v[0].th, rakeParts: v }, dock);
+				if (!('error' in r)) rs.push(r);
+			}
+		}
 		if (!rs.length) return planOne(area, entry, opts, dock);
 		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
 		// turning spaces made: one per lane end it turns at
 		const spaces = (r: PlanResult) => r.steps.filter((st) => st.kind === 'plow' && /^Lane \d/.test(st.label)).length;
 		const covMax = Math.max(...rs.map((r) => r.stats.coverage));
-		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.02);
+		// Keith prefers the fewest turning spaces: a plan that clears nearly as much with fewer of them wins
+		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.04);
 		const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
 		const ok2 = ok.filter((r) => r.stats.badSpin <= bMin + 1);
 		const b = ok2.reduce((x, y) => (spaces(y) < spaces(x) || (spaces(y) === spaces(x) && effort(y) < effort(x)) ? y : x));
@@ -3944,7 +3974,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			// like Yarbo's Parallel pattern: split into parts, each back and forth in its own direction
 			// (edge ring first: the lanes start with the middle of the tracks on the band's middle line)
 			const Q = ring ? inset(rings0, ringMid + BACK) : inset(rings0, M);
-			const parts = P.laneDir !== undefined ? [{ rings: Q, th: P.laneDir }] : splitParts(Q, s, hw, 2 * QUARTER + s);
+			const parts = rake && P.rakeParts ? P.rakeParts.map((pt) => ({ rings: growPart(pt.rings, 0, Q), th: pt.th })).filter((pt) => pt.rings.length) : P.laneDir !== undefined ? [{ rings: Q, th: P.laneDir }] : splitParts(Q, s, hw, 2 * QUARTER + s);
 			parts.forEach((pt, pi) => {
 				const R = parts.length > 1 ? growPart(pt.rings, 0.15, Q) : pt.rings;
 				// ideal with turning spaces, lanes along the way in: shift them so one starts right at the entry
@@ -4829,6 +4859,15 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 						const nv = navPlan(q, hd, 25) ?? (t > 0 ? backAcross(q, hd) : null);
 						if (nv) return { nv, a: q, lead: null };
 					}
+					// the lane starts where another part meets this one: start it back in the cleared part,
+					// from a spot with room to spin, and plow straight on through any snow left at the seam
+					for (let t = 0.2; t <= 4; t += 0.1) {
+						const q = add(a0, mul(u, -t));
+						if (!inside(q, A) || edgeDist(q) < P.margin + hw - 0.02) break;
+						if (!spinIn(q)) continue;
+						const nv = navPlan(q, hd, 25);
+						if (nv) return { nv, a: q, lead: null };
+					}
 					return null;
 				};
 				opts.sort((x, y) => x.c - y.c);
@@ -4894,13 +4933,27 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					if (k === 0 && !rakeIn) {
 						rakeIn = true;
 						const u = dir(h);
+						// (the entry is on the edge: the first stretch is closer to it than half the blower)
 						let t = 0;
-						while (t < 60 && inside(add(p, mul(u, t + 0.1)), A) && edgeDist(add(p, mul(u, t + 0.1))) >= P.margin + hw - 0.02) t += 0.1;
+						const okIn = (q: Pt) => inside(q, A) && edgeDist(q) >= P.margin + hw - 0.02;
+						while (t < 1 && !okIn(add(p, mul(u, t + 0.1)))) t += 0.1;
+						while (t < 60 && okIn(add(p, mul(u, t + 0.1)))) t += 0.1;
 						if (t > 1.5) {
 							const line = [p, add(p, mul(u, t))];
 							if (plowR(line, 'Straight in from the entry')) lastLane = line;
 							continue;
 						}
+					}
+					// the rest of this part can't be reached from here: go on with the other parts
+					if (pool.length < left0.length) {
+						curPart = -2;
+						continue;
+					}
+					// boxed in where one part ends (snow all round): back out to room to turn, then look again
+					{
+						const n0 = raw.length;
+						unstick();
+						if (raw.length > n0) continue;
 					}
 					if (crossBack()) continue;
 					warnings.push(`${left0.length} of the lanes can't be reached without a 90° turn on snow (no turning space fits), so they are left out.`);

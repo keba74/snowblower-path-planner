@@ -444,18 +444,35 @@ export function buildRun(
 			// a spin point behind the pathway start, on cleared ground. Nearest first, straight behind
 			// first, then up to 30° off. From there it drives straight to the start, plowing any snow
 			// left on the way (forward on fresh snow is fine; only spins need cleared ground).
+			// the turning pad itself may sit a little short of room to spin (the area's own planner checks it
+			// a bit more loosely): start the routes from the nearest spot that has it, a straight drive away
+			let H = hub;
+			if (hub && !spinnable(ap.res.grid, hub)) {
+				H = null;
+				let bd = Infinity;
+				for (let dy = -2; dy <= 2; dy += 0.1)
+					for (let dx = -2; dx <= 2; dx += 0.1) {
+						const q: Pt = [hub[0] + dx, hub[1] + dy],
+							d = Math.hypot(dx, dy);
+						if (d < bd && d <= 2 && spinnable(ap.res.grid, q) && clearLine(ap.res.grid, hub, q, false)) {
+							bd = d;
+							H = q;
+						}
+					}
+			}
 			let P: Pt | null = null,
 				tries = 0;
 			search: for (let kk = 0; kk <= 15; kk += 0.1)
 				for (const off of [0, 10, -10, 20, -20, 30, -30]) {
 					if (kk < 0.05 && off) continue;
 					const q = add(S, mul(dir(hs + (off * Math.PI) / 180), -kk));
-					if (spinnable(g, q) && tries++ < 25 && (!hub || route(g, hub, q))) {
+					if (spinnable(g, q) && tries++ < 25 && (!hub || (H && route(g, H, q)))) {
 						P = q;
 						break search;
 					}
 				}
-			const wp = hub && P ? route(g, hub, P) : null;
+			const wh = hub && H && P ? route(g, H, P) : null;
+			const wp = wh && hub && H && H !== hub ? [hub, ...wh] : wh;
 			if (!hub || !P || !wp) {
 				warnings.push(`Can't drive over cleared ground in ${ap.area.name} to the start of pathway “${cp.link.path.name}” without spinning on snow. Start that pathway somewhere more open, or nearer the turning pad.`);
 				continue;

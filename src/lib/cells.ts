@@ -104,6 +104,46 @@ export interface Part {
 }
 
 /**
+ * Two parts cut at an inside corner (an L or a T): the cut runs on from one of the corner's edges right
+ * across. Each part gets its own best lane direction (`turn` = what a turn-around costs). Cheapest first.
+ */
+export function cornerSplits(rings0: Pt[][], s: number, hw: number, turn: number, extra: number[] = [], minArea = 6): { parts: Part[]; c: number; cut: number }[] {
+	const rings = fromD(simplifyPathsD(toD(rings0), 0.3, true));
+	const out: { parts: Part[]; c: number; cut: number }[] = [];
+	for (const r of rings) {
+		const n = r.length,
+			ccw = signedArea(r) > 0;
+		for (let i = 0; i < n; i++) {
+			const a = r[(i + n - 1) % n],
+				v = r[i],
+				b = r[(i + 1) % n];
+			const cr = (v[0] - a[0]) * (b[1] - v[1]) - (v[1] - a[1]) * (b[0] - v[0]);
+			// an inside (reflex) corner turns against the ring's direction
+			if (ccw ? cr >= -1e-6 : cr <= 1e-6) continue;
+			// along either of the corner's edges, or any other way every 15°
+			const es: Pt[] = [
+				[v[0] - a[0], v[1] - a[1]],
+				[b[0] - v[0], b[1] - v[1]]
+			];
+			for (let deg = 0; deg < 180; deg += 15) es.push([Math.cos((deg * Math.PI) / 180), Math.sin((deg * Math.PI) / 180)]);
+			for (const t of extra) es.push([Math.cos(t), Math.sin(t)]);
+			for (const e of es) {
+				const L = Math.hypot(e[0], e[1]);
+				if (L < 1e-6) continue;
+				const d: Pt = [e[0] / L, e[1] / L];
+				const A = halfPlane(rings, v, d, 1),
+					B = halfPlane(rings, v, d, -1);
+				if (area(A) < minArea || area(B) < minArea) continue;
+				const da = bestDir(A, s, hw, turn),
+					db = bestDir(B, s, hw, turn);
+				out.push({ parts: [{ rings: A, th: da.th }, { rings: B, th: db.th }], c: da.c + db.c, cut: Math.atan2(d[1], d[0]) });
+			}
+		}
+	}
+	return out.sort((x, y) => x.c - y.c);
+}
+
+/**
  * Split the ground the lanes cover into parts with their own lane direction, wherever a straight
  * cut saves more than `penalty` metres of driving (turn-arounds included), up to `depth` cuts deep.
  */
