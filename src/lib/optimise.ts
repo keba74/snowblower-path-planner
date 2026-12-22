@@ -72,7 +72,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 		// don't ride along cleared tracks), plus snow left behind at three times what plowing it would take
 		const missed = (1 - st.coverage) * st.areaM2;
 		const score = st.effort + st.overD + (3 * missed) / LANE_W;
-		return { effort: st.effort, over: st.overD, score, coverage: st.coverage, cov, bad: st.badSpin };
+		return { effort: st.effort, over: st.overD, score, coverage: st.coverage, cov, bad: st.ruleBreaks };
 	};
 	const s0 = evalRun(cur);
 	const start = { effort: s0?.effort ?? Infinity, over: s0?.over ?? Infinity, score: s0?.score ?? Infinity, coverage: s0?.coverage ?? 0 };
@@ -109,13 +109,13 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			if (r) tried.push({ o, r });
 			yield { done, total, trying: `${name(id)}: ${describe(o)}`, best };
 		}
-		// the lowest score, never with a spin on snow (where anything without one was found)
-		// and clearing this area within 1% of the most any try cleared, so it can't save battery by
+		// the lowest score among the runs that break the fewest of Keith's rules (the rule checker),
+		// clearing this area within 1% of the most any of them cleared, so it can't save battery by
 		// leaving snow
 		const pick = () => {
 			if (!tried.length) return null;
-			const clean0 = tried.filter((t) => t.r.bad === 0),
-				pool = clean0.length ? clean0 : tried;
+			const minBad = Math.min(...tried.map((t) => t.r.bad)),
+				pool = tried.filter((t) => t.r.bad === minBad);
 			const floor = Math.max(...pool.map((t) => t.r.cov.get(id) ?? 0)) - 0.01;
 			return pool.filter((t) => (t.r.cov.get(id) ?? 0) >= floor).reduce((x, y) => (y.r.score < x.r.score ? y : x));
 		};
@@ -135,7 +135,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			if (mode === 'twostep') yield* tryOne({ mode, zoneAccess: inp.opts.zoneAccess === 'own' ? 'lane' : 'own' });
 		}
 		// 3. the lane direction, every 5°, for the best setting of each of the best three patterns
-		const bestOf = (mode: string) => tried.filter((t) => t.o.mode === mode && t.r.bad === 0 && (t.r.cov.get(id) ?? 0) >= floor0).reduce<(typeof tried)[number] | null>((x, y) => (!x || y.r.score < x.r.score ? y : x), null);
+		const bestOf = (mode: string) => tried.filter((t) => t.o.mode === mode && t.r.bad === Math.min(...tried.map((x) => x.r.bad)) && (t.r.cov.get(id) ?? 0) >= floor0).reduce<(typeof tried)[number] | null>((x, y) => (!x || y.r.score < x.r.score ? y : x), null);
 		for (const mode of top) {
 			if (!LANE_LIKE.has(mode!)) continue;
 			const bm = bestOf(mode!);

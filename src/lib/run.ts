@@ -6,6 +6,7 @@
 // pathways it has already plowed. Where an area has several pathways onward, the farthest branch
 // goes first. The robot never reverses onto snow it hasn't plowed.
 
+import { verifyRun, summary, type Violation } from './verify';
 import { plan, STUCK_R, slice, pointAt, centreSpins, pivotBack, spinRadius, inside, polyLen, spinOK, cellAt, arc, Heap, type Pt, type Step, type Grid, type PlanOptions, type PlanResult, type ThrowMark, type Block } from './planner';
 
 export interface AreaXY {
@@ -54,6 +55,8 @@ export interface RunStats {
 	effort: number;
 	/** driving or plowing over ground that is already cleared */
 	overD: number;
+	/** places the rule checker found the run breaking a rule */
+	ruleBreaks: number;
 }
 
 export interface RunResult {
@@ -64,6 +67,8 @@ export interface RunResult {
 	areas: AreaReport[];
 	/** run areas that no chain of pathways from the dock reaches */
 	unreached: string[];
+	/** where the finished run breaks the rules (the rule checker, independent of the planners) */
+	violations: Violation[];
 }
 
 type Node = 'dock' | string;
@@ -166,7 +171,8 @@ export function buildRun(
 		warnings,
 		areas: [],
 		unreached: [...runSet].map((id) => byId.get(id)!.name),
-		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0, turns: 0, effort: 0, overD: 0 }
+		violations: [],
+		stats: { coverage: 0, areaM2: 0, plowD: 0, revD: 0, trD: 0, pathD: 0, pivots: 0, fieldSpins: 0, passes: 0, secondPasses: 0, added: 0, snowOut: 0, snowLeft: 0, snowWrong: 0, badSpin: 0, turns: 0, effort: 0, overD: 0, ruleBreaks: 0 }
 	};
 	if (!dock) {
 		warnings.push('Set the dock, then draw a pathway from it into an area.');
@@ -596,5 +602,21 @@ export function buildRun(
 	for (const r of reports) if (plans.has(r.id) && !visited.has(r.id)) r.error = 'not reached over cleared ground';
 	for (const [id, { area }] of plans) if (!visited.has(id)) warnings.push(`“${area.name}” is planned but the robot can't get to it over cleared ground, so it is left out.`);
 	if (!plans.size && !unreached.length && runSet.size) warnings.push('None of the areas in this run could be planned.');
-	return { steps: seq, grids, warnings, stats: st, areas: reports, unreached };
+	// the rule checker: replay the finished run on its own and list every rule it breaks
+	const violations = verifyRun({
+		steps: seq,
+		areas: [...visited].map((id) => plans.get(id)!.area).map((a) => ({ outer: a.outer, holes: a.holes })),
+		paths: paths.map((x) => x.pts),
+		dock,
+		width: full.width,
+		machineLen: full.machineLen,
+		machineWid: full.machineWid,
+		back: pivotBack(full.machineLen),
+		radius: full.radius,
+		fanRadius: opts.fanRadius ?? 0.9
+	});
+	const sm = summary(violations);
+	if (sm) warnings.unshift(sm);
+	st.ruleBreaks = violations.length;
+	return { steps: seq, grids, warnings, stats: st, areas: reports, unreached, violations };
 }

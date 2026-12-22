@@ -258,7 +258,7 @@ export class MapView {
 		}
 	}
 
-	drawPlan(r: { steps: Step[]; grids: Grid[] } | null, F: LocalFrame | null, showCov: boolean, showThrow: boolean) {
+	drawPlan(r: { steps: Step[]; grids: Grid[]; violations?: { at: Pt; note: string; step: number }[] } | null, F: LocalFrame | null, showCov: boolean, showThrow: boolean) {
 		const { L } = this;
 		this.gPath.clearLayers();
 		this.gThrow.clearLayers();
@@ -311,6 +311,11 @@ export class MapView {
 				L.polyline([F.toLL(t.p), F.toLL(end)], { color: t.q < 0 ? C.bad : t.q === 2 ? C.ok : C.ice, weight: t.q < 0 ? 3 : 1.5, interactive: false }).addTo(this.gThrow);
 			});
 		}
+		// the rule checker's finds
+		for (const v of r.violations ?? [])
+			L.marker(F.toLL(v.at), { icon: L.divIcon({ className: 'rulex', html: '✕', iconSize: [18, 18], iconAnchor: [9, 9] }), zIndexOffset: 900 })
+				.bindTooltip(`Breaks a rule: ${v.note} (${r.steps[v.step]?.label ?? ''})`)
+				.addTo(this.gPath);
 		const seen = new Set<string>();
 		for (const st of r.steps)
 			if (st.kind === 'reverse') {

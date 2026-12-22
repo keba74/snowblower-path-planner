@@ -1877,7 +1877,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
 	// branch families off anything already plowed. Nothing is fixed in advance.
 	commit(entryFamily);
-	if (ideal) {
+	if (ideal && !rake) {
 		hubD = 0;
 		hub = entry;
 	}
@@ -2796,7 +2796,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (dd > ownL && !clearRun(tail, q)) break;
 				for (const sg of [1, -1]) {
 					const h2 = hq + (sg * Math.PI) / 2;
-					if (!spinWay(Ef, q, hq, h2, BACK, P.machineLen - BACK, hw)) continue;
+					if (!spinWay(Ef, q, hq, h2, BACK, P.machineLen - BACK, P.machineWid / 2)) continue;
 					for (let e = 0.1; e <= 3; e += 0.1) {
 						const Z = add(q, mul(dir(h2), e));
 						if (!clearRun(q, Z)) break;
@@ -2825,7 +2825,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 								sn = Math.sin(sg * th);
 							const C: Pt = add(O, [v[0] * cs - v[1] * sn, v[0] * sn + v[1] * cs]),
 								hh = h + sg * th;
-							if (!spinWay(Ef, C, hh, hh, BACK, behindL, hw)) break;
+							if (!spinWay(Ef, C, hh, hh, BACK, behindL, P.machineWid / 2)) break;
 							pts.push(add(C, mul(dir(hh), BACK)));
 							if (spinIn(C)) {
 								const c = r * th;
@@ -4355,7 +4355,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		let rakeIn = false;
 		let rakeForce: { sg: Seg; rev: boolean; a: Pt } | null = null;
 		let rakeCurve: Pt[] | null = null;
-		let rakeStub: { track: Pt[]; side: number; prev: { e: Pt; nl: Pt; side: number }; done: boolean } | null = null;
+		let rakeStub: { track: Pt[]; side: number; prev: { e: Pt; nl: Pt; side: number }; done: boolean; unstuck?: boolean } | null = null;
 		// Where the prongs can't make a turning space (curves too wide, or no room for them): back up a
 		// little and plow gentle S-curves over onto the next lanes, out to the edge, one after another, each
 		// backed out along its own track, until the ends of four tracks side by side give room to spin.
@@ -4590,6 +4590,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					}
 				}
 				if (at < 0) continue;
+				// Keith: never back a long way down a cleared lane. Where the first room to turn is far back,
+				// carve a turning space here first (prongs to the side with snow), as at any lane end
 				for (let d = at - 0.2; d >= 0; d -= 0.1) {
 					const q = pointAt(T, d).p;
 					if (spinIn(q)) {
@@ -4922,6 +4924,14 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				// Keith: no 90° turns on snow in this pattern at all. From the entry, plow straight in and make a
 				// turning space at the end of that; anywhere else, leave the lanes it can't reach and say so
 				if (!rakeNv) {
+					// Keith: back up only as far as the first spot to turn round, then see what it can reach
+					// going forwards, before carving long curves backed out over cleared ground
+					if (rakeStub && !rakeStub.done && !rakeStub.unstuck) {
+						rakeStub.unstuck = true;
+						const n0 = raw.length;
+						unstick();
+						if (raw.length > n0) continue;
+					}
 					if (rakeStub && !rakeStub.done && rakeStub.side) {
 						rakeStub.done = true;
 						sync();
@@ -5076,7 +5086,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			let Hp: Pt | null = null;
 			// (with a little room to spare: the run on to the next area checks the full circle)
 			for (const c of cs)
-				if (spinOK(Ef, c.q, halfFoot + Ef.cell, Infinity, 0) && spinIn(c.q)) {
+				if (spinOK(Ef, c.q, halfFoot + 0.2, Infinity, 0) && spinIn(c.q)) {
 					Hp = c.q;
 					break;
 				}
@@ -6380,7 +6390,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (!st.hub) fieldSpins++;
 		// a little slack for grid rounding at the circle's rim
 		// the way round that keeps the body off snow, if the shorter way doesn't
-		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, hw, idx);
+		const way = spinWay(G, st.at!, st.from ?? st.heading!, st.heading!, BACK, P.machineLen - BACK, P.machineWid / 2, idx);
 		if (way) st.way = way;
 		// safe when the whole circle is cleared, or the body's sweep that way is
 		st.ok = (spinOK(G, st.at!, halfFoot - G.cell, idx, SLIVER) || !!way) && !nearStuck(st.at!);

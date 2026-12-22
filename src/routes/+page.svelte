@@ -1273,7 +1273,7 @@
 		{#if !result?.steps.length && !error}<p class="hint">{!S.areas.length ? 'Draw an area to see a path.' : !S.dock ? 'Set the dock to see a path.' : 'Draw a pathway from the dock into an area to see a path.'}</p>{/if}
 		{#if compare.length}
 			<table class="cmp">
-				<thead><tr><th>Pattern</th><th>Battery*</th><th>vs ideal</th><th>Over cleared**</th><th>Spins</th><th>Cleared</th></tr></thead>
+				<thead><tr><th>Pattern</th><th>Battery*</th><th>vs ideal</th><th>Over cleared**</th><th>Spins</th><th>Rule breaks</th><th>Cleared</th></tr></thead>
 				<tbody>
 					{#each compare as c (c.k)}
 						{@const best = Math.min(...compare.filter((x) => x.s && x.k !== 'ideal').map((x) => x.s!.effort))}
@@ -1285,15 +1285,16 @@
 								<td>{c.k === 'ideal' ? 'ref.' : ref ? `+${Math.round((100 * (c.s.effort - ref.effort)) / ref.effort)}%` : '…'}</td>
 								<td>{fmtFt(c.s.overD)}</td>
 								<td>{c.s.pivots}</td>
+								<td class:bad={!!c.s.ruleBreaks}>{c.s.ruleBreaks ?? '–'}</td>
 								<td>{(c.s.coverage * 100).toFixed(1)}%</td>
 							{:else}
-								<td colspan="5" class="dim">working…</td>
+								<td colspan="6" class="dim">working…</td>
 							{/if}
 						</tr>
 					{/each}
 				</tbody>
 			</table>
-			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. "vs ideal" is how much more battery a pattern takes than the ideal reference, which spins anywhere. Tap a row to switch pattern.</p>
+			<p class="hint">*All driving, forward and backward, with each 90° spin counted as 3 ft. **Driving, backing up or plowing over ground that's already cleared. "vs ideal" is how much more battery a pattern takes than the ideal reference, which spins anywhere. Rule breaks: places where the rule checker, which replays each finished plan move by move, finds it breaking one of your rules (marked ✕ on the map). Tap a row to switch pattern.</p>
 		{/if}
 		{#if result?.steps.length || optRun}
 			<div class="opt">
@@ -1895,6 +1896,12 @@
 	}
 	:global(.cov) {
 		image-rendering: pixelated;
+	}
+	:global(.rulex) {
+		color: #ff3b4e;
+		font: 700 16px/18px system-ui, sans-serif;
+		text-align: center;
+		text-shadow: 0 0 3px #000, 0 0 3px #000;
 	}
 	@media (max-width: 760px) {
 		.app {
