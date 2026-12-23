@@ -12,10 +12,11 @@
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
 import { verifyRun } from './verify';
+import { runEngine } from './engine';
 import { splitParts, cornerSplits, laneSegs, growPart, corridorPlan, type CorridorPlan, type Part } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
-export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring' | 'blocks' | 'rake';
+export type Mode = 'curves' | 'spin' | 'lanes' | 'zones' | 'twostep' | 'ideal' | 'corners' | 'trident' | 'free' | 'ring' | 'blocks' | 'rake' | 'engine';
 
 export interface Area {
 	outer: Pt[];
@@ -124,6 +125,8 @@ export interface PlanOptions {
 	/** free mode in two stages: first carve the spin zones it chooses (each a drive out and a fan
 	 *  of curves, plowed forward), then plow the passes, spinning only on cleared ground */
 	zones?: boolean;
+	/** path engine: what this try prefers (the rules are the same for all of them) */
+	engineTry?: { dirs: number[]; tidy: number; regular: number; edgeFirst: number; far: number };
 	/** two-stage free mode: the most spin zones it tries before the passes (default 4) */
 	maxZones?: number;
 }
@@ -825,7 +828,7 @@ function laneAngle(A: Shape, s: number): number {
  */
 export function plan(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: Pt | null = null): PlanResult | { error: string } {
 	const r = planDir(area, entry, opts, dock);
-	if (opts.noShrink || 'error' in r || r.hub) return r;
+	if (opts.noShrink || 'error' in r || r.hub || opts.mode === 'engine') return r;
 	// No room for a turning pad with curves this wide (a small area): try tighter curves here only,
 	// halving down to 2 ft, and keep the first that has room to spin.
 	const R0 = opts.radius ?? DEFAULTS.radius;
@@ -1139,6 +1142,42 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (b !== best) b.warnings.unshift(`The edge ring ${why}, so this area uses ${b === lanesR ? 'Straight lanes' : 'Trident turns'} instead.`);
 		return b;
 	}
+	if (opts.mode === 'engine' && !opts.engineTry && (area.outer?.length ?? 0) >= 3) {
+		// the engine keeps to the rules whatever it prefers, so try a few preferences and keep the plan
+		// that clears about as much as any for the least driving and the least snow left lying
+		const o = area.outer,
+			es = o.map((a, i) => sub(o[(i + 1) % o.length], a)).sort((a, b) => len(b) - len(a)),
+			long = angOf(es[0]);
+		const other = es.find((e) => Math.abs(Math.sin(angOf(e) - long)) > 0.3),
+			b = other ? angOf(other) : long + Math.PI / 2;
+		const x = long + Math.PI / 2;
+		const all = [
+			{ dirs: [long], tidy: 0.3, regular: 0.2, edgeFirst: 0, far: 0 },
+			{ dirs: [long], tidy: 0, regular: 0, edgeFirst: 0, far: 0 },
+			{ dirs: [x], tidy: 0.2, regular: 0.3, edgeFirst: 0.1, far: 0 },
+			{ dirs: [long, b], tidy: 0.3, regular: 0.3, edgeFirst: 0, far: 0.02 },
+			{ dirs: [long, x], tidy: 0, regular: 0.3, edgeFirst: 0, far: 0 },
+			{ dirs: [b], tidy: 0.3, regular: 0.2, edgeFirst: 0, far: 0 },
+			{ dirs: [x], tidy: 0, regular: 0, edgeFirst: 0, far: 0 },
+			{ dirs: [long], tidy: 0.5, regular: 0.4, edgeFirst: 0.2, far: 0.02 }
+		];
+		// (fewer in a big area, where each takes longer)
+		const m2 = Math.abs(o.reduce((m, p, i) => m + p[0] * o[(i + 1) % o.length][1] - o[(i + 1) % o.length][0] * p[1], 0)) / 2,
+			tries = all.slice(0, m2 < 80 ? 8 : m2 < 350 ? 4 : 2);
+		const rs: PlanResult[] = [];
+		for (const engineTry of tries) {
+			const r = planOne(area, entry, { ...opts, engineTry }, dock);
+			if (!('error' in r)) rs.push(r);
+			// (a part no try can get to, such as a drive too narrow to turn in: more tries won't either)
+			const cs = rs.map((x) => x.stats.coverage);
+			if (cs.length >= 3 && Math.max(...cs) < 0.9 && Math.max(...cs) - Math.min(...cs) < 0.05) break;
+		}
+		if (!rs.length) return planOne(area, entry, { ...opts, engineTry: tries[0] }, dock);
+		const top = Math.max(...rs.map((r) => r.stats.coverage));
+		// snow left lying counts as what plowing it again would take
+		const score = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT + (r.stats.snowLeft * r.stats.areaM2) / (DEFAULTS.width * 0.67);
+		return rs.filter((r) => r.stats.coverage >= top - 0.015).reduce((x, y) => (score(y) < score(x) ? y : x));
+	}
 	if (opts.mode === 'rake' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// ideal with turning spaces: the lanes along the way in from the entry (so the first lane starts
 		// there), the fewest lanes, or across them; clears about as much, then fewest spins on snow, then least driving
@@ -1258,7 +1297,9 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const ringMode = P.mode === 'ring' || !!P.ringFirst || !!blockList;
 	/** Keith 2026-12-20: the ideal's back-and-forth lanes, a small turning space carved at each lane end instead of the 90° turns */
 	const rake = P.mode === 'rake';
-	const ideal = P.mode === 'ideal' || ringMode || rake;
+	/** the path engine (engine.ts) makes the moves; the rest here only throws the snow and adds it all up */
+	const engine = P.mode === 'engine';
+	const ideal = P.mode === 'ideal' || ringMode || rake || engine;
 	const turnFirst = P.turnFirst !== false && !ideal;
 	const STUB = 'Lane end behind spin zone';
 	const A: Shape = { outer: area.outer, holes: area.holes ?? [] };
@@ -1314,7 +1355,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	const rings0 = shapeRings(A.outer, A.holes);
 	const area0 = ringsArea(rings0);
 	// (not in Ideal with turning spaces: its lanes and fans go right to the edges, so there's nothing left for laps)
-	let nLaps = rake ? 0 : Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
+	let nLaps = rake || engine ? 0 : Math.max(0, Math.min(3, Math.round(P.edgeLaps ?? 0)));
 	// fewer laps where the band would take most of the area
 	while (nLaps > 0 && ringsArea(inset(rings0, P.margin + nLaps * s)) < 0.2 * area0) nLaps--;
 	// The edge laps follow the edges round sharp corners, turning up to 90° on the spot: by then
@@ -1890,7 +1931,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	// Candidates are new spines (or corridors) straight out of the turning pad in every direction, plus
 	// branch families off anything already plowed. Nothing is fixed in advance.
 	commit(entryFamily);
-	if (ideal && !rake) {
+	if (ideal && !rake && !engine) {
 		hubD = 0;
 		hub = entry;
 	}
@@ -3549,7 +3590,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	/** back to the dock: forwards to it, turn round there and back in (how the Yarbo docks) */
 	function dockIn() {
 		if (!dock) return;
-		if (endsAtHub && (ringMode || rake)) return;
+		if (endsAtHub && (ringMode || rake || engine)) return;
 		if ((!turnFirst && !ringMode) || len(sub(entry, dock)) < 1.2) {
 			move('reverse', [entry, dock], 'Back up to the dock');
 			return;
@@ -6248,7 +6289,35 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	}
 
 	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
-	if (ideal) idealRun();
+	if (engine) {
+		const t = P.engineTry ?? { dirs: [P.laneDir ?? h0], tidy: 0.3, regular: 0.3, edgeFirst: 0, far: 0 };
+		const r = runEngine({
+			outer: A.outer,
+			holes: A.holes,
+			entry,
+			h0,
+			width: P.width,
+			pass: s,
+			margin: P.margin,
+			machineLen: P.machineLen,
+			machineWid: P.machineWid,
+			back: BACK,
+			fanRadius: Math.max(0.6, P.fanRadius ?? 0.9),
+			maxBack: 6,
+			stuck: stuckAt,
+			stuckR: halfFoot + STUCK_R,
+			throwDist: Dat,
+			...t
+		});
+		raw.push(...r.steps);
+		// (the older patterns' advice about spines and turning pads doesn't apply)
+		for (let i = warnings.length - 1; i >= 0; i--) if (warnings[i].startsWith('There is no room to spin near the entry')) warnings.splice(i, 1);
+		if (r.hub) {
+			hub = r.hub;
+			hubD = 0;
+			endsAtHub = true;
+		} else warnings.push('There is no room to turn anywhere near where the pathway comes in, so the engine has no safe first move. Aim the pathway at more open ground.');
+	} else if (ideal) idealRun();
 	else if (corners) {
 		// the drive in and the turning pad: part of getting out to the first spin zone
 		const n0 = raw.length;
@@ -6387,7 +6456,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		}
 	}
 	if (!ideal) runLaps();
-	if (!ringMode) goHome();
+	if (!ringMode && !engine) goHome();
 	dockIn();
 	flush();
 	simulate(0);
@@ -6420,7 +6489,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		return ks;
 	};
 	const minRedo = 0.25 / (G.cell * G.cell); // a quarter square metre of snow, at the original depth
-	for (let round = 0; ideal && !ringMode && !rake && round < 3; round++) {
+	for (let round = 0; ideal && !ringMode && !rake && !engine && round < 3; round++) {
 		// ideal reference: plow again any lane with snow thrown back onto it
 		const lanes = seq.filter((st) => st.kind === 'plow' && st.pts.length === 2);
 		const redo = lanes.filter((st) => swept(st).reduce((s0, k) => s0 + snow[k], 0) >= minRedo);
@@ -6467,7 +6536,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		if (!st.ok) badSpin++;
 	});
 	if (skipped) warnings.push(`${skipped} short lanes are left out because the machine can't turn into them without spinning on snow.`);
-	if (ideal && !ringMode && !rake) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
+	if (ideal && !ringMode && !rake && !engine) warnings.push(`Ideal reference: it spins and backs up anywhere, as if it never got stuck. ${badSpin} of its spins are on snow (orange), where the real machine might get stuck.`);
 	else if (badSpin) warnings.push(`${badSpin} spins happen where the ground isn't fully cleared yet (red circles).`);
 
 	const plowN = seq.filter((x) => x.kind === 'plow').length;

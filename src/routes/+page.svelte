@@ -75,7 +75,7 @@
 	const sliders: Slider[] = [
 		{ k: 'radius', label: 'Tightest curve on fresh snow', unit: 'ft radius', min: 1, max: 60, step: 0.5, note: 'Every curve on fresh snow, pathways included, uses at least this radius.' },
 		{ k: 'zoneRadius', label: 'Tightest curve while carving spin zones', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['corners', 'trident'], note: 'Fewest spin zones and Trident turns: used only for the green drives that make the spin zones and corridors. The lanes keep the curve above. Set it to what your Yarbo can manage in fresh snow; never more than the curve above.' },
-		{ k: 'fanRadius', label: 'Fan curve', unit: 'ft radius', min: 1, max: 20, step: 0.5, modes: ['rake'], note: 'Ideal with turning spaces: how tightly each fan prong curves, on its own, not limited by the curve settings above. Each prong turns 90°, like the turn it replaces, or further where it follows an edge that turns more.' },
+		{ k: 'fanRadius', label: 'Fan curve', unit: 'ft radius', min: 1, max: 20, step: 0.5, modes: ['rake', 'engine'], note: 'Path engine and Ideal with turning spaces: how tightly each fan prong curves, on its own, not limited by the curve settings above. Each prong turns 90°, like the turn it replaces, or further where it follows an edge that turns more.' },
 		{ k: 'fanStretch', label: 'Prongs reach on to the edge within', unit: 'ft', min: 0, max: 10, step: 0.5, modes: ['rake'], note: 'Ideal with turning spaces: a prong that would stop this close to the edge carries on to it, so no strip of snow is left between the prongs and the edge. 0 turns it off.' },
 		{ k: 'ringRadius', label: 'Edge ring corner curve', unit: 'ft radius', min: 1, max: 60, step: 0.5, modes: ['ring', 'blocks'], note: 'Edge ring first and boundary laps follow the edge, but where it turns tighter than this the laps round the corner off at this radius. Bigger is safer but leaves more snow in tight corners, and narrow parts may not fit a ring at all.' },
 		{ k: 'ribAngle', label: 'Steepest branch angle', unit: '°', min: 15, max: 90, step: 5, modes: ['curves'], note: 'Branches leave at any angle up to this, whichever clears most for the least driving.' },
@@ -421,6 +421,7 @@
 	}
 	// ---------- the patterns side by side ----------
 	const MODES: { k: Mode; label: string }[] = [
+		{ k: 'engine', label: 'Path engine' },
 		{ k: 'curves', label: 'Gentle curves' },
 		{ k: 'spin', label: 'Spin corridors' },
 		{ k: 'lanes', label: 'Straight lanes' },
@@ -452,9 +453,9 @@
 		cmpWorker?.terminate();
 		cmpWorker = null;
 		const modes = optOk ? [...MODES, { k: 'best' as Mode, label: 'Best found (optimiser)' }] : MODES;
-		compare = modes.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : null }));
+		compare = modes.map((m) => ({ ...m, s: m.k === p.mode ? main.stats : m.k === 'engine' && instead ? instead.stats : null }));
 		if (!main.steps.length) return (compare = []);
-		const todo = modes.filter((m) => m.k !== p.mode);
+		const todo = modes.filter((m) => m.k !== p.mode && !(m.k === 'engine' && instead));
 		const seq = planSeq;
 		const w = (cmpWorker = newWorker());
 		const next = () => {
@@ -514,6 +515,10 @@
 	}
 	function replan() {
 		busy = false;
+		instead = null;
+		brokeBy = null;
+		ahead?.w.terminate();
+		ahead = null;
 		planSeq++;
 		cmpWorker?.terminate();
 		cmpWorker = null;
@@ -547,10 +552,7 @@
 			r = b;
 			result = r;
 			if (r.steps.length) {
-				if (drawBreaks(r, f)) {
-					scheduleCompare(f, areas, r);
-					return;
-				}
+				if (fallsShort(r)) return useEngine(r, f, areas);
 				mv?.drawPlan(r, f, showCov, showThrow);
 				buildTimeline();
 				scheduleCompare(f, areas, r);
@@ -559,6 +561,7 @@
 		}
 		const seq = planSeq;
 		mainWorker?.terminate();
+		if (p.mode !== 'engine') aheadEngine(f, areas);
 		const w = (mainWorker = newWorker());
 		busy = true;
 		w.onmessage = (e) => {
@@ -566,7 +569,9 @@
 			if (mainWorker === w) mainWorker = null;
 			if (seq !== planSeq) return;
 			busy = false;
-			showPlan(e.data.result as RunResult, f, areas);
+			const r = e.data.result as RunResult;
+			if (r.steps.length && fallsShort(r) && p.mode !== 'engine') useEngine(r, f, areas);
+			else showPlan(r, f, areas);
 		};
 		w.onerror = (e) => {
 			e.preventDefault();
@@ -580,7 +585,60 @@
 		};
 		w.postMessage({ type: 'run', kind: p.mode, key: '', ...runArgs(f, areas, p.mode) });
 	}
+	/** Keith: showing where a path breaks the rules doesn't help, something has to make the right path.
+	 *  The chosen pattern broke a rule here, so the path engine builds one that doesn't. */
+	const fallsShort = (r: RunResult) => r.violations.length > 0 || r.areas.some((a) => a.coverage < 0.9);
+	let instead = $state.raw<RunResult | null>(null);
+	let brokeBy = $state<{ label: string; what: string } | null>(null);
+	// the engine works alongside the chosen pattern, so there is less to wait for when it is needed
+	type Ahead = { w: Worker; r: RunResult | null; failed: boolean; then: (() => void) | null };
+	let ahead: Ahead | null = null;
+	function aheadEngine(f: LocalFrame, areas: AreaState[]) {
+		ahead?.w.terminate();
+		const a: Ahead = { w: newWorker(), r: null, failed: false, then: null };
+		ahead = a;
+		a.w.onmessage = (e) => {
+			a.w.terminate();
+			a.r = e.data.result as RunResult;
+			a.then?.();
+		};
+		a.w.onerror = (e) => {
+			e.preventDefault();
+			a.w.terminate();
+			a.failed = true;
+			a.then?.();
+		};
+		a.w.postMessage({ type: 'run', kind: 'engine', key: '', ...runArgs(f, areas, 'engine') });
+	}
+	function useEngine(r: RunResult, f: LocalFrame, areas: AreaState[]) {
+		const seq = planSeq;
+		const low = r.areas.reduce((x, y) => (y.coverage < x.coverage ? y : x));
+		brokeBy = { label: [...MODES, { k: 'best' as Mode, label: 'Best found' }].find((m) => m.k === p.mode)?.label ?? 'This pattern', what: r.violations.length ? `breaks your rules ${r.violations.length} ${r.violations.length === 1 ? 'time' : 'times'} here` : `clears only ${Math.round(low.coverage * 100)}% of ${low.name}` };
+		result = null;
+		mv?.drawPlan(null, null, showCov, showThrow);
+		if (!ahead) aheadEngine(f, areas);
+		const a = ahead!;
+		busy = true;
+		const then = () => {
+			if (seq !== planSeq) return;
+			busy = false;
+			const b = a.r;
+			// (nothing better: the chosen pattern's own plan, or where it breaks the rules)
+			if (!b || !b.steps.length || b.violations.length || (!r.violations.length && b.stats.coverage < r.stats.coverage)) {
+				brokeBy = null;
+				return showPlan(r, f, areas);
+			}
+			instead = b;
+			result = b;
+			mv?.drawPlan(b, f, showCov, showThrow);
+			buildTimeline();
+			scheduleCompare(f, areas, r);
+		};
+		if (a.r || a.failed) then();
+		else a.then = then;
+	}
 	function showPlan(r: RunResult, f: LocalFrame, areas: AreaState[]) {
+		if (ahead && !ahead.r) ahead.w.terminate();
 		result = r;
 		if (!r.steps.length) {
 			mv?.drawPlan(null, null, showCov, showThrow);
@@ -1230,6 +1288,9 @@
 
 		<h2>4. Pattern</h2>
 		<div class="seg" role="radiogroup" aria-label="Pattern">
+			<button role="radio" aria-checked={p.mode === 'engine'} class:on={p.mode === 'engine'} onclick={() => setParam('mode', 'engine')}>
+				<b>Path engine (builds from your rules)</b><span>No fixed pattern. It builds the path one move at a time and tries each move against your rules first. A move that breaks one is thrown away and the next best is tried; at a dead end it takes moves back. It is also used when another pattern breaks a rule or leaves a big part of an area.</span>
+			</button>
 			<button role="radio" aria-checked={p.mode === 'curves'} class:on={p.mode === 'curves'} onclick={() => setParam('mode', 'curves')}>
 				<b>Gentle curves</b><span>Spines from the turning pad with branching ribs on gentle arcs.</span>
 			</button>
@@ -1281,7 +1342,7 @@
 			<label class="check"><input type="checkbox" bind:checked={showAreas} onchange={showZoneAreas} /> Show the spin zones and corridors (shaded green), also in Play</label>
 			{#each preview as a (a.name)}<p class="hint"><b>{a.name}:</b> {a.parts} {a.parts === 1 ? 'part' : 'parts'}, {a.corridors} spin {a.corridors === 1 ? 'corridor' : 'corridors'}, {a.zones} spin zones.</p>{/each}
 		{:else}
-		<p class="hint">{p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'rake' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
+		<p class="hint">{p.mode === 'engine' ? 'It tries several plans for each area and keeps the one that clears the most for the least driving. The finished path is still checked by the separate rule checker.' : p.mode === 'ideal' ? 'The lane direction is picked automatically. This pattern ignores the curve radius and the spin rules, so the real machine may get stuck at the orange spins.' : p.mode === 'lanes' || p.mode === 'rake' || p.mode === 'zones' || p.mode === 'twostep' ? 'The lane direction is picked automatically to give the fewest turns. A spin only happens where its whole circle is inside the area and already cleared.' : 'Spines and corridors are placed automatically, one at a time, wherever the most snow is still left.'}</p>
 		{/if}
 		{#if p.mode === 'curves'}
 			<label class="check"
@@ -1452,6 +1513,8 @@
 			<div class="mapmsg">{error}</div>
 		{:else if S.areas.length && !S.dock}
 			<div class="mapmsg info">Tap Set dock, then tap where the charging dock is.</div>
+		{:else if brokeBy && instead && !playing && tPos < 1e-3}
+			<div class="mapmsg info">{brokeBy.label} {brokeBy.what}. This is the path engine's path instead: it breaks no rules.</div>
 		{:else if result && result.violations?.length}
 			<div class="mapmsg">
 				No plan passes all your rules here, so no path is shown. The best try with this pattern broke them {result.violations.length} times ({breaksByArea(result)}).
@@ -1472,7 +1535,7 @@
 		{#if busy}
 			<div class="planning" role="status" aria-live="polite">
 				<span class="spinner" aria-hidden="true"></span>
-				<span>Planning the path… {busySecs}s{busySecs >= 10 ? '. Ideal with turning spaces can take about a minute.' : ''}</span>
+				<span>{brokeBy ? `${brokeBy.label} ${brokeBy.what}. The path engine is building a better path… ` : 'Planning the path… '}{busySecs}s{busySecs >= 10 ? '. This can take about a minute.' : ''}</span>
 			</div>
 		{/if}
 		{#if !tilesOk}<div class="nomap">The map imagery isn't loading. Check your connection, or switch to Street with the layers button.</div>{/if}
@@ -1909,7 +1972,9 @@
 		display: flex;
 		align-items: center;
 		gap: 10px;
-		max-width: calc(100% - 140px);
+		width: max-content;
+		max-width: min(420px, calc(100% - 24px));
+		box-sizing: border-box;
 		background: #13242f;
 		border: 1px solid var(--ice);
 		padding: 10px 14px;

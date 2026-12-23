@@ -26,6 +26,7 @@ const FT = 0.3048;
 const LANE_W = 0.533;
 const LANE_LIKE = new Set(['lanes', 'zones', 'twostep', 'corners', 'trident']);
 const NAMES: Record<string, string> = {
+	engine: 'Path engine',
 	curves: 'Gentle curves',
 	spin: 'Spin corridors',
 	lanes: 'Straight lanes',
@@ -92,7 +93,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 	ids.sort((a, b) => size(b) - size(a));
 	const zr = Math.min(inp.full.radius, inp.opts.zoneRadius ?? inp.full.radius);
 	const zrs = [...new Set([3 * FT, 5 * FT, 10 * FT].filter((z) => z <= inp.full.radius + 1e-9).concat([zr]))];
-	const perArea = 7 + 3 * (zrs.length + 2) + 3 * 36 + 2;
+	const perArea = 8 + 3 * (zrs.length + 2) + 3 * 36 + 2;
 	const total = ids.length * perArea;
 	let done = 0;
 	const name = (id: string) => inp.areas.find((a) => a.id === id)!.name;
@@ -120,7 +121,7 @@ export function* optimise(inp: OptInput): Generator<OptStep, OptStep> {
 			return pool.filter((t) => (t.r.cov.get(id) ?? 0) >= floor).reduce((x, y) => (y.r.score < x.r.score ? y : x));
 		};
 		// 1. every pattern, as it picks things itself
-		for (const mode of ['ring', 'lanes', 'trident', 'corners', 'zones', 'twostep', 'curves', 'spin'] as const) yield* tryOne({ mode });
+		for (const mode of ['engine', 'ring', 'lanes', 'trident', 'corners', 'zones', 'twostep', 'curves', 'spin'] as const) yield* tryOne({ mode });
 		// 2. the pattern-specific switches on the best two patterns
 		const floor0 = Math.max(...tried.map((t) => t.r.cov.get(id) ?? 0)) - 0.01;
 		const top = [...new Set(tried.filter((t) => (t.r.cov.get(id) ?? 0) >= floor0 - 0.02).sort((a, b) => a.r.score - b.r.score).map((t) => t.o.mode))].slice(0, 3);
