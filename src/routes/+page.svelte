@@ -34,6 +34,16 @@
 	let tilesOk = $state(true);
 	let panelOpen = $state(true);
 	let busy = $state(false);
+	// how long the current plan has been working, for the map's "Planning…" card
+	let busySince = 0,
+		busySecs = $state(0);
+	$effect(() => {
+		if (!busy) return;
+		busySince = Date.now();
+		busySecs = 0;
+		const iv = setInterval(() => (busySecs = Math.floor((Date.now() - busySince) / 1000)), 1000);
+		return () => clearInterval(iv);
+	});
 
 	let mapEl: HTMLDivElement;
 	let mv: MapView | null = null;
@@ -1459,6 +1469,12 @@
 		{:else if result && result.steps.length && result.stats.coverage < 0.5}
 			<div class="mapmsg">Only {Math.round(result.stats.coverage * 100)}% of the area is reached. {result.warnings[0] ?? ''}</div>
 		{/if}
+		{#if busy}
+			<div class="planning" role="status" aria-live="polite">
+				<span class="spinner" aria-hidden="true"></span>
+				<span>Planning the path… {busySecs}s{busySecs >= 10 ? '. Ideal with turning spaces can take about a minute.' : ''}</span>
+			</div>
+		{/if}
 		{#if !tilesOk}<div class="nomap">The map imagery isn't loading. Check your connection, or switch to Street with the layers button.</div>{/if}
 		{#if !panelOpen}<button class="primary showpanel" onclick={() => (panelOpen = true)}>Show panel</button>{/if}
 	</div>
@@ -1883,6 +1899,37 @@
 		padding: 10px 12px;
 		border-radius: 8px;
 		font-size: 14px;
+	}
+	.planning {
+		position: absolute;
+		left: 50%;
+		bottom: 34px;
+		transform: translateX(-50%);
+		z-index: 1001;
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		max-width: calc(100% - 140px);
+		background: #13242f;
+		border: 1px solid var(--ice);
+		padding: 10px 14px;
+		border-radius: 8px;
+		font-size: 14px;
+		box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+	}
+	.spinner {
+		flex: none;
+		width: 18px;
+		height: 18px;
+		border: 3px solid rgba(255, 255, 255, 0.25);
+		border-top-color: var(--ice);
+		border-radius: 50%;
+		animation: spin 0.9s linear infinite;
+	}
+	@keyframes spin {
+		to {
+			transform: rotate(360deg);
+		}
 	}
 	.mapmsg.info {
 		background: #13242f;
