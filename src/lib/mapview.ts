@@ -314,7 +314,7 @@ export class MapView {
 		// the rule checker's finds
 		for (const v of r.violations ?? [])
 			L.marker(F.toLL(v.at), { icon: L.divIcon({ className: 'rulex', html: '✕', iconSize: [18, 18], iconAnchor: [9, 9] }), zIndexOffset: 900 })
-				.bindTooltip(`Breaks a rule: ${v.note} (${r.steps[v.step]?.label ?? ''})`)
+				.bindTooltip(`Breaks a rule: ${v.note}` + (r.steps[v.step] ? ` (${r.steps[v.step].label})` : ''))
 				.addTo(this.gPath);
 		const seen = new Set<string>();
 		for (const st of r.steps)

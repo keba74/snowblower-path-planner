@@ -537,6 +537,10 @@
 			r = b;
 			result = r;
 			if (r.steps.length) {
+				if (drawBreaks(r, f)) {
+					scheduleCompare(f, areas, r);
+					return;
+				}
 				mv?.drawPlan(r, f, showCov, showThrow);
 				buildTimeline();
 				scheduleCompare(f, areas, r);
@@ -575,13 +579,40 @@
 			fx?.draw(0, 1);
 			return;
 		}
+		if (drawBreaks(r, f)) {
+			scheduleCompare(f, areas, r);
+			return;
+		}
 		mv?.drawPlan(r, f, showCov, showThrow);
 		buildTimeline();
 		scheduleCompare(f, areas, r);
 	}
+	/** Keith 2026-12-23: a plan that breaks any rule is not shown. Only its rule breaks are marked, so he sees where every try failed. */
+	function drawBreaks(r: RunResult, f: LocalFrame): boolean {
+		if (!r.violations.length) return false;
+		const vs = r.violations.map((v) => ({ ...v, note: `${v.note} (${r.steps[v.step]?.label ?? ''})`, step: -1 }));
+		mv?.drawPlan({ steps: [], grids: [], violations: vs }, f, false, false);
+		mv?.drawBot(null, 0, null, 0, 0, 0);
+		fx?.set([], null);
+		fx?.draw(0, 1);
+		TL = [];
+		return true;
+	}
+	/** rule breaks per area, from the area name at the start of each move's label */
+	function breaksByArea(r: RunResult): string {
+		const n = new Map<string, number>();
+		for (const v of r.violations) {
+			const m = /^([^:]+):/.exec(r.steps[v.step]?.label ?? '');
+			const k = m ? m[1] : 'drives between areas';
+			n.set(k, (n.get(k) ?? 0) + 1);
+		}
+		return [...n].map(([k, c]) => `${k} ${c}`).join(', ');
+	}
 
 	// ---------- playback ----------
 	type Seg = { si: number; t0: number; t1: number; pivot?: boolean; c?: boolean; at?: Pt; h0?: number; dh?: number; a?: Pt; b?: Pt; h?: number; s0?: number };
+	/** a plan is drawn and can be played only when it breaks none of the rules */
+	const planShown = $derived(!!result?.steps.length && !result.violations?.length);
 	let TL: Seg[] = [];
 	let tlLen = $state(0);
 	let tPos = $state(0);
@@ -1346,9 +1377,9 @@
 
 		<h2>6. Watch it run</h2>
 		<div class="row">
-			<button onclick={togglePlay} disabled={!result?.steps.length}>{playing ? 'Pause' : 'Play'}</button>
-			<button onclick={() => jump(-1)} disabled={!result?.steps.length}>◀ Step</button>
-			<button onclick={() => jump(1)} disabled={!result?.steps.length}>Step ▶</button>
+			<button onclick={togglePlay} disabled={!planShown}>{playing ? 'Pause' : 'Play'}</button>
+			<button onclick={() => jump(-1)} disabled={!planShown}>◀ Step</button>
+			<button onclick={() => jump(1)} disabled={!planShown}>Step ▶</button>
 		</div>
 		<div class="sl">
 			<label for="spd">Playback speed</label><output>{speed}×</output>
@@ -1369,7 +1400,7 @@
 		/>
 		<label class="check"><input type="checkbox" bind:checked={showSnow} onchange={showPose} /> Show thrown snow and the piles it leaves</label>
 		<p class="hint">While playing, the area shows as snow. Ground disappears from it as it is plowed, and orange lines show the passes still to come (green and red in Fewest spin zones). Rewind to the start to see the whole plan again.</p>
-		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!result?.steps.length}>Back to the whole plan</button></div>
+		<div class="row"><button onclick={() => { stop(); tPos = 0; showPose(); }} disabled={!planShown}>Back to the whole plan</button></div>
 		<p class="step">{stepText}</p>
 
 		<h2>7. Save</h2>
@@ -1392,8 +1423,8 @@
 			<button onclick={() => { io = JSON.stringify($state.snapshot(S)); hint = 'Your current layout is in the box below. Copy it to share it.'; }}>Show current layout</button>
 		</div>
 		<div class="row">
-			<button onclick={exportGeo} disabled={!result?.steps.length}>Path as GeoJSON</button>
-			<button onclick={passList} disabled={!result?.steps.length}>Pass list</button>
+			<button onclick={exportGeo} disabled={!planShown}>Path as GeoJSON</button>
+			<button onclick={passList} disabled={!planShown}>Pass list</button>
 		</div>
 		<textarea bind:value={io} placeholder="Exports appear here. Paste a saves export or a layout here, then press Import saves."></textarea>
 
@@ -1411,6 +1442,11 @@
 			<div class="mapmsg">{error}</div>
 		{:else if S.areas.length && !S.dock}
 			<div class="mapmsg info">Tap Set dock, then tap where the charging dock is.</div>
+		{:else if result && result.violations?.length}
+			<div class="mapmsg">
+				No plan passes all your rules here, so no path is shown. The best try with this pattern broke them {result.violations.length} times ({breaksByArea(result)}).
+				Each ✕ marks a spot: tap it to see which rule. The pattern table below shows how close each pattern gets.
+			</div>
 		{:else if result && !result.steps.length && result.warnings.length}
 			<div class="mapmsg">{result.warnings[0]}</div>
 		{:else if result?.areas.some((a) => a.error)}
