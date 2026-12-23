@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import 'leaflet/dist/leaflet.css';
-	import { FT, IN, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step, type FreeModel, type PlanOptions } from '../lib/planner';
+	import { FT, IN, engineScore, DEFAULTS, pivotBack, spinRadius, polyLen, inside, type Pt, type Step, type FreeModel, type PlanOptions } from '../lib/planner';
 	import { startModel } from '../lib/learn';
 	import { buildRun, extendInto, type RunResult } from '../lib/run';
 	import { describe as describeOpt } from '../lib/optimise';
@@ -517,7 +517,7 @@
 		busy = false;
 		instead = null;
 		brokeBy = null;
-		ahead?.w.terminate();
+		stopAhead();
 		ahead = null;
 		planSeq++;
 		cmpWorker?.terminate();
@@ -561,7 +561,20 @@
 		}
 		const seq = planSeq;
 		mainWorker?.terminate();
-		if (p.mode !== 'engine') aheadEngine(f, areas);
+		mainWorker = null;
+		aheadEngine(f, areas);
+		if (p.mode === 'engine') {
+			const a = ahead!;
+			busy = true;
+			a.then = () => {
+				if (seq !== planSeq) return;
+				busy = false;
+				if (a.r) return showPlan(a.r, f, areas);
+				error = 'The path engine hit a problem. Try moving a pathway end a little.';
+				clearPlan();
+			};
+			return;
+		}
 		const w = (mainWorker = newWorker());
 		busy = true;
 		w.onmessage = (e) => {
@@ -570,7 +583,7 @@
 			if (seq !== planSeq) return;
 			busy = false;
 			const r = e.data.result as RunResult;
-			if (r.steps.length && fallsShort(r) && p.mode !== 'engine') useEngine(r, f, areas);
+			if (r.steps.length && fallsShort(r)) useEngine(r, f, areas);
 			else showPlan(r, f, areas);
 		};
 		w.onerror = (e) => {
@@ -591,24 +604,36 @@
 	let instead = $state.raw<RunResult | null>(null);
 	let brokeBy = $state<{ label: string; what: string } | null>(null);
 	// the engine works alongside the chosen pattern, so there is less to wait for when it is needed
-	type Ahead = { w: Worker; r: RunResult | null; failed: boolean; then: (() => void) | null };
+	type Ahead = { ws: Worker[]; r: RunResult | null; done: boolean; then: (() => void) | null };
 	let ahead: Ahead | null = null;
+	const stopAhead = () => ahead?.ws.forEach((w) => w.terminate());
+	/** the engine in a few workers at once, each trying other preferences: the best path of them all */
 	function aheadEngine(f: LocalFrame, areas: AreaState[]) {
-		ahead?.w.terminate();
-		const a: Ahead = { w: newWorker(), r: null, failed: false, then: null };
+		stopAhead();
+		const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - (p.mode === 'engine' ? 0 : 1)));
+		const a: Ahead = { ws: [], r: null, done: false, then: null };
 		ahead = a;
-		a.w.onmessage = (e) => {
-			a.w.terminate();
-			a.r = e.data.result as RunResult;
+		let left = n;
+		const end = (w: Worker, r: RunResult | null) => {
+			w.terminate();
+			const worse = (x: RunResult, y: RunResult) => x.violations.length - y.violations.length || y.areas.filter((q) => !q.error).length - x.areas.filter((q) => !q.error).length || engineScore(x.stats) - engineScore(y.stats);
+			if (r?.steps.length && (!a.r?.steps.length || worse(r, a.r) < 0)) a.r = r;
+			else a.r ??= r;
+			if (--left) return;
+			a.done = true;
 			a.then?.();
 		};
-		a.w.onerror = (e) => {
-			e.preventDefault();
-			a.w.terminate();
-			a.failed = true;
-			a.then?.();
-		};
-		a.w.postMessage({ type: 'run', kind: 'engine', key: '', ...runArgs(f, areas, 'engine') });
+		for (let k = 0; k < n; k++) {
+			const w = newWorker(),
+				args = runArgs(f, areas, 'engine');
+			a.ws.push(w);
+			w.onmessage = (e) => end(w, e.data.result as RunResult);
+			w.onerror = (e) => {
+				e.preventDefault();
+				end(w, null);
+			};
+			w.postMessage({ type: 'run', kind: 'engine', key: '', ...args, opts: { ...args.opts, engineShare: { k, n } } });
+		}
 	}
 	function useEngine(r: RunResult, f: LocalFrame, areas: AreaState[]) {
 		const seq = planSeq;
@@ -634,11 +659,11 @@
 			buildTimeline();
 			scheduleCompare(f, areas, r);
 		};
-		if (a.r || a.failed) then();
+		if (a.done) then();
 		else a.then = then;
 	}
 	function showPlan(r: RunResult, f: LocalFrame, areas: AreaState[]) {
-		if (ahead && !ahead.r) ahead.w.terminate();
+		if (ahead && !ahead.done) stopAhead();
 		result = r;
 		if (!r.steps.length) {
 			mv?.drawPlan(null, null, showCov, showThrow);

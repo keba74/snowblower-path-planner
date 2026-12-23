@@ -34,14 +34,20 @@ export interface EngineInput {
 	stuckR: number;
 	/** directions for the passes across the middle, besides the ones along the edges */
 	dirs: number[];
+	/** what stopping and setting off again counts as, on top of the driving (m): more makes for longer passes */
+	stop: number;
+	/** after the first plan: how many moves it may try in going back to earlier ones and on another way */
+	extra: number;
 	/** how strongly it prefers snow further from a throw line (0: not at all), and that distance */
 	far: number;
 	throwDist: (p: Pt) => number;
 	/** how much more a move along an edge is worth: a cleared band round the edge has room to turn */
 	edgeFirst: number;
-	/** how much it holds back from a pass with snow left on both sides (0 to 1): keeps it to neat rows */
-	tidy: number;
-	/** how much it holds back from passes off the regular lines (0 to 1), used only to open up room */
+	/** how much a move is worth for leaving the snow in one piece with short sides, in cells per cell of
+	 *  side (0: not at all): it plows along what is cleared already and leaves no strips behind */
+	neat: number;
+	/** how much longer a pass off the regular lines counts as (0: no longer): they are there to open up room,
+	 *  and make for a tangle where rows would do */
 	regular: number;
 }
 
@@ -57,6 +63,8 @@ export interface EngineResult {
 
 const CELL = 0.1;
 const SPIN_COST = 0.9144;
+/** what a square metre left uncleared counts as, in metres of driving: a bit more than the last ones cost */
+export const LEFT_COST = 20;
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 const dirOf = (h: number): Pt => [Math.cos(h), Math.sin(h)];
 const at = (p: Pt, h: number, d: number): Pt => [p[0] + Math.cos(h) * d, p[1] + Math.sin(h) * d];
@@ -229,13 +237,20 @@ export function runEngine(I: EngineInput): EngineResult {
 			for (let i = 0; i < nx; i++) D[j * nx + i] = Math.sqrt(dd[i]) * CELL;
 		}
 	};
+	// ground a move is about to clear, for looking ahead: `extra` counts it as cleared already
+	const exIn = new Uint32Array(N);
+	let exId = 0;
+	const lookAhead = (ks: number[]) => {
+		exId++;
+		for (const k of ks) exIn[k] = exId;
+	};
 	const nearStuck = (c: Pt) => I.stuck.some((q) => dist(q, c) < I.stuckR);
 	// on the grid every spot is a cell's middle, so the circle is a hair larger for the rounding
 	const roomCell = (k: number) => k >= 0 && D[k] >= spinR && (!I.stuck.length || !nearStuck(ctr(k)));
 	/** the cells of the machine's turning circle, as offsets, from the middle of a cell */
 	const rc = Math.ceil((spinR + 0.08) / CELL) + 1;
 	/** room to spin round c, with `extra` cleared as well */
-	const roomAt = (c: Pt, extra?: Set<number>) => {
+	const roomAt = (c: Pt, extra = false) => {
 		const ci = Math.floor((c[0] - x0) / CELL),
 			cj = Math.floor((c[1] - y0) / CELL);
 		for (let j = cj - rc; j <= cj + rc; j++)
@@ -245,24 +260,31 @@ export function runEngine(I: EngineInput): EngineResult {
 				if (dx * dx + dy * dy > spinR * spinR) continue;
 				if (i < 0 || j < 0 || i >= nx || j >= ny) return false;
 				const k = j * nx + i;
-				if (G[k] === 2 || (G[k] === 0 && !extra?.has(k))) return false;
+				if (G[k] === 2 || (G[k] === 0 && !(extra && exIn[k] === exId))) return false;
 			}
 		return !I.stuck.length || !nearStuck(c);
 	};
 	/** the body (the blower as wide as it is, the tracks behind it narrower) over cleared ground only */
-	const bodyClear = (c: Pt, h: number, extra?: Set<number>) => {
-		const u = dirOf(h);
-		// (the corners first: most misses show there)
-		for (const [a, b] of [[BACK, side - 0.03], [BACK, 0.03 - side], [-rear, side - 0.08], [-rear, 0.08 - side]]) {
-			const k = cellAt(c[0] + u[0] * a - u[1] * b, c[1] + u[1] * a + u[0] * b);
-			if (k < 0 || G[k] === 2 || (G[k] === 0 && !extra?.has(k))) return false;
-		}
-		for (let a = -rear; a <= BACK + 1e-9; a += CELL * 0.8) {
-			const w = a > BACK - 0.4 ? side - 0.03 : side - 0.08;
-			for (let b = -w; b <= w + 1e-9; b += w / 4) {
-				const k = cellAt(c[0] + u[0] * a - u[1] * b, c[1] + u[1] * a + u[0] * b);
-				if (k < 0 || G[k] === 2 || (G[k] === 0 && !extra?.has(k))) return false;
-			}
+	const bodyAt: [number, number][] = [[BACK, side - 0.03], [BACK, 0.03 - side], [-rear, side - 0.08], [-rear, 0.08 - side]];
+	// (the corners first: most misses show there)
+	for (let a = -rear; a <= BACK + 1e-9; a += CELL * 0.8) {
+		const w = a > BACK - 0.4 ? side - 0.03 : side - 0.08;
+		for (let b = -w; b <= w + 1e-9; b += w / 4) bodyAt.push([a, b]);
+	}
+	const bodyF = Float64Array.from(bodyAt.flat());
+	const bodyClear = (c: Pt, h: number, extra = false) => {
+		const ux = Math.cos(h) / CELL,
+			uy = Math.sin(h) / CELL,
+			cx = (c[0] - x0) / CELL,
+			cy = (c[1] - y0) / CELL;
+		for (let q = 0; q < bodyF.length; q += 2) {
+			const a = bodyF[q],
+				b = bodyF[q + 1],
+				i = Math.floor(cx + ux * a - uy * b),
+				j = Math.floor(cy + uy * a + ux * b);
+			if (i < 0 || j < 0 || i >= nx || j >= ny) return false;
+			const k = j * nx + i;
+			if (G[k] === 2 || (G[k] === 0 && !(extra && exIn[k] === exId))) return false;
 		}
 		return true;
 	};
@@ -393,7 +415,7 @@ export function runEngine(I: EngineInput): EngineResult {
 		return { pts, end };
 	};
 	/** forwards on a curve over cleared ground until there is room to spin */
-	const curveOff = (p: Pose, extra: Set<number>): { pts: Pt[]; end: Pose; cost: number } | null => {
+	const curveOff = (p: Pose, extra: boolean): { pts: Pt[]; end: Pose; cost: number } | null => {
 		let best: { pts: Pt[]; end: Pose; cost: number } | null = null;
 		for (const r of [0.6, 0.9, 1.4, 2.5])
 			for (const sg of [1, -1])
@@ -431,7 +453,7 @@ export function runEngine(I: EngineInput): EngineResult {
 
 	/** out of the end of a track it has just driven, by what is cleared already: ahead, back a little,
 	 *  or back a little and off on a curve */
-	const wayOut = (track: Pt[], extra: Set<number>, used = 0): Exit | null => {
+	const wayOut = (track: Pt[], extra: boolean, used = 0): Exit | null => {
 		const L = lengthOf(track),
 			E = track[track.length - 1];
 		const h = backOn(track, 0.01).h;
@@ -471,7 +493,8 @@ export function runEngine(I: EngineInput): EngineResult {
 	 *  room to spin */
 	const leftIn = new Uint32Array(N);
 	let leftId = 0;
-	const carve = (track: Pt[], extra0: Set<number>, budget: number): Exit | null => {
+	const carve = (track: Pt[], extra0: number[], budget: number): Exit | null => {
+		lookAhead(extra0);
 		const L = lengthOf(track),
 			rf = I.fanRadius;
 		let best: Exit | null = null;
@@ -542,7 +565,7 @@ export function runEngine(I: EngineInput): EngineResult {
 						out = true;
 						break;
 					}
-					if (G[k] === 0 && !extra0.has(k)) need.push(k);
+					if (G[k] === 0 && exIn[k] !== exId) need.push(k);
 				}
 			if (out || nearStuck(X)) continue;
 			// the one that clears the most of what is needed for its driving, again and again
@@ -561,7 +584,7 @@ export function runEngine(I: EngineInput): EngineResult {
 			for (const pr of prongs) {
 				// only the ones that get near it are worth looking at
 				if (dist(pr.pts[pr.pts.length >> 1], X) > spinR + 1.4) continue;
-				pr.cells ??= under(pr.pts, hw).filter((k) => !extra0.has(k));
+				pr.cells ??= under(pr.pts, hw).filter((k) => exIn[k] !== exId);
 				const sc = gain(pr);
 				if (sc > 0) pool.push({ pr, sc });
 			}
@@ -677,7 +700,8 @@ export function runEngine(I: EngineInput): EngineResult {
 	const addTracks = (ln: Line, reachR: number) => {
 		let s: number | null = null;
 		for (let t = -reachR; t <= reachR + DS; t += DS) {
-			const ok = t <= reachR && bladeOK(at(ln.p, ln.h, t), ln.h);
+			const p = at(ln.p, ln.h, t);
+			const ok = t <= reachR && bladeOK(p, ln.h);
 			if (ok && s === null) s = t;
 			if (!ok && s !== null) {
 				const n = Math.round((t - DS - s) / DS);
@@ -780,6 +804,37 @@ export function runEngine(I: EngineInput): EngineResult {
 		return best;
 	};
 
+	/** what clearing these cells is worth: how many they are, and how much shorter it makes the sides of
+	 *  the snow that is left (or longer: then it is worth less) */
+	let neat = I.neat,
+		stop = I.stop;
+	const markIn = new Uint32Array(N);
+	let markId = 0;
+	const worth = (...sets: Iterable<number>[]) => {
+		let n = 0,
+			sides = 0;
+		const id = ++markId;
+		for (const s of sets)
+			for (const k of s)
+				if (markIn[k] !== id) {
+					markIn[k] = id;
+					n++;
+				}
+		if (!neat) return n;
+		const did = ++markId;
+		for (const s of sets)
+			for (const k of s) {
+				if (markIn[k] !== id) continue;
+				for (const o of [1, -1, nx, -nx]) {
+					const q = k + o;
+					if (G[q] !== 0) sides++;
+					else if (markIn[q] !== id && markIn[q] !== did) sides--;
+				}
+				markIn[k] = did;
+			}
+		return Math.max(n * 0.15, n + neat * sides);
+	};
+
 	/** plow from s along h as far as it goes, and out again: the best stop, or null */
 	/** turning spaces worked out before, and where the ground has changed since (boxes, one a move) */
 	const carved = new Map<string, { n: number; ex: Exit | null }>(),
@@ -814,48 +869,35 @@ export function runEngine(I: EngineInput): EngineResult {
 			if (plowAll.length < 4) continue;
 			let w = 1;
 			if (tr.line.edge) w *= 1 + I.edgeFirst;
-			if (tr.line.free) w *= 1 - I.regular;
 			if (I.far) {
 				const t = I.throwDist([(s[0] + full[0]) / 2, (s[1] + full[1]) / 2]);
 				if (isFinite(t)) w *= Math.exp(I.far * t);
 			}
-			if (I.tidy) {
-				// snow on both sides all along: it would cut the snow in two
-				let n = 0,
-					both = 0;
-				const nn = dirOf(h + Math.PI / 2),
-					o = hw + 0.15;
-				for (let q = i0; q <= last; q += 4) {
-					const p = P(q),
-						a = cellAt(p[0] + nn[0] * o, p[1] + nn[1] * o),
-						b = cellAt(p[0] - nn[0] * o, p[1] - nn[1] * o);
-					n++;
-					if (a >= 0 && b >= 0 && G[a] === 0 && G[b] === 0) both++;
-				}
-				w *= 1 - (I.tidy * both) / Math.max(1, n);
-			}
 			// the least it could cost, before working out how to get there and out again
 			const least = Math.max(0, dist(pose.c, s) - BACK - 0.5) + 0.8,
 				len = dist(s, full);
-			if (Math.min((least + len) / (plowAll.length * w), (least + len + 4) / ((plowAll.length + 60) * w)) >= cut()) continue;
+			const most0 = worth(plowAll);
+			if (Math.min((least + len) / (most0 * w), (least + len + 4) / ((most0 + 60) * w)) >= cut()) continue;
 			const st = startsAt(s, h);
 			if (!st) continue;
 			const kS = cellAt(st.pose.c[0], st.pose.c[1]),
 				d1 = dist(pose.c, st.pose.c),
 				hd = d1 > 0.05 ? Math.atan2(st.pose.c[1] - pose.c[1], st.pose.c[0] - pose.c[0]) : st.pose.h;
 			const before = (d1 < 0.02 ? 0 : nav[kS]) + turnCost(hd - pose.h) + turnCost(st.pose.h - hd) + st.cost;
+			if (Math.min((before + len) / (most0 * w), (before + len + 4) / ((most0 + 60) * w)) >= cut()) continue;
 			const consider = (e: Pt, mayCarve: boolean) => {
-				const plow = new Set(under([s, e], hw));
-				if (plow.size < 4) return;
+				const plow = e === full ? plowAll : under([s, e], hw);
+				if (plow.length < 4) return;
+				lookAhead(plow);
 				const L = dist(s, e);
 				const make = (ex: Exit): Move => {
-					const cost = before + L + ex.cost,
-						fresh = plow.size + ex.stamps.length;
+					const cost = before + L * (tr.line.free ? 1 + I.regular : 1) + ex.cost,
+						fresh = plow.length + ex.stamps.length;
 					// (every stop and start costs a little too)
-					return { line: tr.line, start: st.pose, join: st.join, joinCost: st.cost, a: st.a, s, e, exit: ex, cells: [...plow], fresh, cost, score: (cost + 0.8) / (fresh * w) };
+					return { line: tr.line, start: st.pose, join: st.join, joinCost: st.cost, a: st.a, s, e, exit: ex, cells: plow, fresh, cost, score: (cost + stop) / (worth(plow, ex.stamps) * w) };
 				};
 				const track = (st.join.length ? [...st.join, s, e] : [st.a, s, e]).filter((q, qi, all) => !qi || dist(q, all[qi - 1]) > 1e-3);
-				const ex = wayOut(track, plow);
+				const ex = wayOut(track, true);
 				if (ex) {
 					const m = make(ex);
 					if (!best || m.score < best.score) best = m;
@@ -863,7 +905,7 @@ export function runEngine(I: EngineInput): EngineResult {
 				if (mayCarve && (!ex || ex.cost > 3))
 					later.push({
 						// at best: a couple of short prongs
-						bound: (before + L + 4.8) / ((plow.size + 60) * w),
+						bound: (before + L + 4.8) / ((worth(plow) + 60) * w),
 						run: () => {
 							// (the same as last time, unless the ground round there has changed since)
 							const key = `${st.a[0].toFixed(2)},${st.a[1].toFixed(2)},${e[0].toFixed(2)},${e[1].toFixed(2)}`;
@@ -936,7 +978,7 @@ export function runEngine(I: EngineInput): EngineResult {
 	interface Opening {
 		e: Pt;
 		ex: Exit;
-		plow: Set<number>;
+		plow: number[];
 		score: number;
 	}
 	const openings: Opening[] = [];
@@ -947,9 +989,9 @@ export function runEngine(I: EngineInput): EngineResult {
 		const back = at(I.entry, I.h0, -0.6);
 		for (let d = 0.8; d <= Math.min(far, 9); d += 0.2) {
 			const e = at(I.entry, I.h0, d),
-				plow = new Set(under([at(I.entry, I.h0, -0.35), e], hw));
+				plow = under([at(I.entry, I.h0, -0.35), e], hw);
 			const ex = carve([back, e], plow, 60);
-			if (ex) openings.push({ e, ex, plow, score: ((d + ex.cost) / (plow.size + ex.stamps.length)) * (1 + 0.1 * d) });
+			if (ex) openings.push({ e, ex, plow, score: ((d + ex.cost) / (plow.length + ex.stamps.length)) * (1 + 0.1 * d) });
 		}
 		openings.sort((p, q) => p.score - q.score);
 	}
@@ -1001,6 +1043,7 @@ export function runEngine(I: EngineInput): EngineResult {
 		steps: number;
 		pose: Pose;
 		total: number;
+		left: number;
 		lane: number;
 		key: string;
 		banned: Set<string>;
@@ -1054,18 +1097,22 @@ export function runEngine(I: EngineInput): EngineResult {
 		carved.clear();
 		return true;
 	};
+	let tried = 0;
+	const goOn = (stuck: () => boolean, enough: () => boolean) => {
 	for (let guard = 0; guard < 1500; guard++) {
+		if (enough()) return false;
+		tried++;
 		dropSlivers();
 		edt();
-		navigate(pose.c);
+		navigate(pose!.c);
 		let best: Move | null = null;
 		const later: Later[] = [];
-		const here = pose.c,
+		const here = pose!.c,
 			near = (t: Track) => Math.min(dist(here, at(t.line.p, t.line.h, t.t0)), dist(here, at(t.line.p, t.line.h, t.t0 + t.n * DS)));
 		// (nearest first: a good one early on rules most of the others out)
 		for (const tr of [...tracks.map((t) => ({ t, d: near(t) })).sort((p, q) => p.d - q.d).map((x) => x.t), ...freeTracks(here)])
 			for (const rev of [false, true]) {
-				const m = tryLine(tr, rev, pose, later, () => best?.score ?? Infinity);
+				const m = tryLine(tr, rev, pose!, later, () => best?.score ?? Infinity);
 				if (m && (!best || m.score < best.score) && !banned.has(keyOf(m))) best = m;
 			}
 		// turning spaces take the longest to work out: only while one could still beat the best so far
@@ -1080,39 +1127,42 @@ export function runEngine(I: EngineInput): EngineResult {
 			// (and not back to where it has already found nothing to do)
 			for (let k = 0; k < N; k++) if (nav[k] < Infinity) idle[k] = 1;
 			const h = hop();
-			if (!h || !emitWay(pose, h.a)) {
-				if (takeBack()) continue;
+			if (!h || !emitWay(pose!, h.a)) {
+				if (stuck()) continue;
 				break;
 			}
 			steps.push(spin(h.a, h.h, 'Spin on cleared ground'));
 			steps.push({ kind: 'transit', pts: [at(h.a, h.h, BACK), at(h.b, h.h, BACK)], label: 'Drive through over cleared ground' });
-			total += turnCost(h.h - pose.h) + dist(h.a, h.b);
+			total += turnCost(h.h - pose!.h) + dist(h.a, h.b);
 			pose = { c: h.b, h: h.h };
 			continue;
 		}
 		const m: Move = best;
 		idle.fill(0);
-		stack.push({ G: G.slice(), steps: steps.length, pose: { ...pose }, total, lane, key: keyOf(m), banned });
-		if (stack.length > 60) stack.shift();
-		if (!emitWay(pose, m.start.c)) {
-			if (takeBack()) continue;
+		stack.push({ G: G.slice(), steps: steps.length, pose: { c: pose!.c, h: pose!.h }, total, left: snowLeft(), lane, key: keyOf(m), banned });
+		if (stack.length > 400) stack.shift();
+		if (!emitWay(pose!, m.start.c)) {
+			if (stuck()) continue;
 			break;
 		}
 		banned = new Set();
-		if (Math.abs(wrap(m.start.h - pose.h)) > 1e-3) {
+		if (Math.abs(wrap(m.start.h - pose!.h)) > 1e-3) {
 			steps.push(spin(m.start.c, m.start.h, 'Spin on cleared ground'));
-			total += turnCost(m.start.h - pose.h);
+			total += turnCost(m.start.h - pose!.h);
 		}
 		const h = Math.atan2(m.e[1] - m.s[1], m.e[0] - m.s[0]);
 		if (m.join.length) steps.push({ kind: 'transit', pts: m.join, label: 'Curve onto the next pass over cleared ground', h1: h });
 		if (dist(m.a, m.s) > 0.02) steps.push({ kind: 'transit', pts: [m.a, m.s], label: 'Drive on over cleared ground', h1: h });
 		steps.push({ kind: 'plow', pts: [m.s, m.e], label: `Pass ${++lane}${m.line.edge ? ' along an edge' : ''}` });
 		steps.push(...m.exit.steps);
-		total += m.joinCost + dist(m.s, m.e) + m.exit.cost;
+		total += m.joinCost + dist(m.s, m.e) * (m.line.free ? 1 + I.regular : 1) + m.exit.cost;
 		stampCells(m.cells);
 		stampCells(m.exit.stamps);
 		pose = { c: m.exit.pose.c, h: m.exit.pose.h };
 	}
+	return true;
+	};
+	goOn(takeBack, () => false);
 
 	const top = furthest as { left: number; G: Uint8Array; steps: Step[]; pose: Pose; total: number } | null;
 	if (top && top.left < snowLeft()) {
@@ -1120,6 +1170,55 @@ export function runEngine(I: EngineInput): EngineResult {
 		steps.splice(0, steps.length, ...top.steps);
 		pose = top.pose;
 		total = top.total;
+	}
+
+	// ----- and better: back to an earlier move, another one there, and on again from it -----
+	// What it did after that point is kept only when the whole plan gets shorter for the snow it clears.
+	if (I.extra && stack.length > 3) {
+		const SNOW = LEFT_COST * CELL * CELL,
+			SLACK = 12;
+		let seed = 7;
+		tried = 0;
+		const rnd = () => {
+			seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+			return seed / 0x7fffffff;
+		};
+		let bestJ = total + SNOW * snowLeft(),
+			kept = { G: G.slice(), steps: steps.slice(), pose: pose as Pose, total, stack: stack.slice() };
+		for (let r = 0; tried < I.extra && r < 400; r++) {
+			const n = kept.stack.length,
+				i = Math.max(1, Math.floor(n * (1 - Math.pow(rnd(), 1.5) * 0.95)) - 1),
+				q = kept.stack[i];
+			G.set(q.G);
+			steps.splice(0, steps.length, ...kept.steps.slice(0, q.steps));
+			pose = { ...q.pose };
+			total = q.total;
+			lane = q.lane;
+			stack.splice(0, stack.length, ...kept.stack.slice(0, i));
+			banned = new Set([...q.banned, q.key]);
+			q.banned = new Set(banned);
+			idle.fill(0);
+			carved.clear();
+			neat = I.neat * (0.5 + 1.3 * rnd());
+			stop = I.stop * (0.5 + 2 * rnd());
+			// (given up once it is well behind the best plan at the same amount of snow left)
+			const behind = () => {
+				const left = snowLeft();
+				let j = i;
+				while (j < n - 1 && kept.stack[j].left > left) j++;
+				return total > kept.stack[j].total + SLACK || total + (left * CELL * CELL) / I.width >= bestJ;
+			};
+			if (!goOn(() => false, behind)) continue;
+			const J = total + SNOW * snowLeft();
+			if (J < bestJ - 0.1) {
+				bestJ = J;
+				kept = { G: G.slice(), steps: steps.slice(), pose: pose as Pose, total, stack: stack.slice() };
+			}
+		}
+		G.set(kept.G);
+		steps.splice(0, steps.length, ...kept.steps);
+		pose = kept.pose;
+		total = kept.total;
 	}
 
 	// ----- back to where it can turn and drive straight out -----

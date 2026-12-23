@@ -12,7 +12,7 @@
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
 import { verifyRun } from './verify';
-import { runEngine } from './engine';
+import { LEFT_COST, runEngine } from './engine';
 import { splitParts, cornerSplits, laneSegs, growPart, corridorPlan, type CorridorPlan, type Part } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
@@ -126,7 +126,9 @@ export interface PlanOptions {
 	 *  of curves, plowed forward), then plow the passes, spinning only on cleared ground */
 	zones?: boolean;
 	/** path engine: what this try prefers (the rules are the same for all of them) */
-	engineTry?: { dirs: number[]; tidy: number; regular: number; edgeFirst: number; far: number };
+	engineTry?: { dirs: number[]; neat: number; stop: number; regular: number; edgeFirst: number; far: number; extra: number };
+	/** path engine: only try the k-th of every n preferences (the others are tried at the same time, elsewhere) */
+	engineShare?: { k: number; n: number };
 	/** two-stage free mode: the most spin zones it tries before the passes (default 4) */
 	maxZones?: number;
 }
@@ -238,6 +240,11 @@ export interface PlanStats {
 	/** plowing distance over ground that was already cleared */
 	replowD: number;
 }
+
+/** how good a path from the engine is, in metres of driving (less is better): snow that's thrown back
+ *  counts as what plowing it again would take, and snow it doesn't clear for more than that */
+export const engineScore = (s: { plowD: number; revD: number; trD: number; turns: number; coverage: number; areaM2: number; snowLeft: number }) =>
+	s.plowD + s.revD + s.trD + s.turns * 3 * FT + (1 - s.coverage) * s.areaM2 * LEFT_COST + (s.snowLeft * s.areaM2) / (DEFAULTS.width * 0.67);
 
 export interface PlanResult {
 	steps: Step[];
@@ -1150,20 +1157,25 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			long = angOf(es[0]);
 		const other = es.find((e) => Math.abs(Math.sin(angOf(e) - long)) > 0.3),
 			b = other ? angOf(other) : long + Math.PI / 2;
-		const x = long + Math.PI / 2;
+		const x = long + Math.PI / 2,
+			hIn = opts.entryHeading ?? (dock && len(sub(entry, dock)) > 0.05 ? angOf(sub(entry, dock)) : long);
+		// (rows along the longest edge and along the next one that runs another way: an L gets rows in both arms)
+		const base = { neat: 1.5, stop: 0.8, regular: 0.3, edgeFirst: 0, far: 0 };
 		const all = [
-			{ dirs: [long], tidy: 0.3, regular: 0.2, edgeFirst: 0, far: 0 },
-			{ dirs: [long], tidy: 0, regular: 0, edgeFirst: 0, far: 0 },
-			{ dirs: [x], tidy: 0.2, regular: 0.3, edgeFirst: 0.1, far: 0 },
-			{ dirs: [long, b], tidy: 0.3, regular: 0.3, edgeFirst: 0, far: 0.02 },
-			{ dirs: [long, x], tidy: 0, regular: 0.3, edgeFirst: 0, far: 0 },
-			{ dirs: [b], tidy: 0.3, regular: 0.2, edgeFirst: 0, far: 0 },
-			{ dirs: [x], tidy: 0, regular: 0, edgeFirst: 0, far: 0 },
-			{ dirs: [long], tidy: 0.5, regular: 0.4, edgeFirst: 0.2, far: 0.02 }
+			{ ...base, dirs: [long, b] },
+			{ ...base, dirs: [long] },
+			{ ...base, dirs: [long, b], neat: 1 },
+			{ ...base, dirs: [x], neat: 1 },
+			{ ...base, dirs: [hIn], neat: 1 },
+			{ ...base, dirs: [long, b], regular: 0.6 },
+			{ ...base, dirs: [b] },
+			{ ...base, dirs: [long, x], neat: 1, far: 0.02 }
 		];
-		// (fewer in a big area, where each takes longer)
+		// (fewer in a big area, where each takes longer; with others at work on it too, more time for each)
 		const m2 = Math.abs(o.reduce((m, p, i) => m + p[0] * o[(i + 1) % o.length][1] - o[(i + 1) % o.length][0] * p[1], 0)) / 2,
-			tries = all.slice(0, m2 < 80 ? 8 : m2 < 350 ? 4 : 2);
+			sh = opts.engineShare ?? { k: 0, n: 1 },
+			each = m2 < 80 ? 4 : m2 < 150 ? 2 : 1,
+			tries = all.filter((_, i) => i % sh.n === sh.k % sh.n).slice(0, sh.n > 1 ? each : Math.max(2, each)).map((t) => ({ ...t, extra: sh.n > 1 ? 400 / each : 150 }));
 		const rs: PlanResult[] = [];
 		for (const engineTry of tries) {
 			const r = planOne(area, entry, { ...opts, engineTry }, dock);
@@ -1173,10 +1185,7 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			if (cs.length >= 3 && Math.max(...cs) < 0.9 && Math.max(...cs) - Math.min(...cs) < 0.05) break;
 		}
 		if (!rs.length) return planOne(area, entry, { ...opts, engineTry: tries[0] }, dock);
-		const top = Math.max(...rs.map((r) => r.stats.coverage));
-		// snow left lying counts as what plowing it again would take
-		const score = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT + (r.stats.snowLeft * r.stats.areaM2) / (DEFAULTS.width * 0.67);
-		return rs.filter((r) => r.stats.coverage >= top - 0.015).reduce((x, y) => (score(y) < score(x) ? y : x));
+		return rs.reduce((x, y) => (engineScore(y.stats) < engineScore(x.stats) ? y : x));
 	}
 	if (opts.mode === 'rake' && opts.laneDir === undefined && (area.outer?.length ?? 0) >= 3) {
 		// ideal with turning spaces: the lanes along the way in from the entry (so the first lane starts
@@ -6290,7 +6299,7 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 
 	if (dock) move('transit', [dock, entry], 'Drive in from the dock');
 	if (engine) {
-		const t = P.engineTry ?? { dirs: [P.laneDir ?? h0], tidy: 0.3, regular: 0.3, edgeFirst: 0, far: 0 };
+		const t = P.engineTry ?? { dirs: [P.laneDir ?? h0], neat: 1, stop: 0.8, regular: 0, edgeFirst: 0, far: 0, extra: 0 };
 		const r = runEngine({
 			outer: A.outer,
 			holes: A.holes,
