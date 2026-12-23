@@ -11,6 +11,7 @@
 // The machine only plows forward, and only ever reverses back along its own fresh track.
 
 import { shapeRings, ringsArea, ringsLen, inset, roundedRing, lapRing, offsetStretch, type LapRing } from './laps';
+import { verifyRun } from './verify';
 import { splitParts, cornerSplits, laneSegs, growPart, corridorPlan, type CorridorPlan, type Part } from './cells';
 export type Pt = [number, number];
 /** 'corners' is a preview only: the split, spin corridors and corner spin zones, no plan */
@@ -1190,9 +1191,21 @@ function planDir(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 		const effort = (r: PlanResult) => r.stats.plowD + r.stats.revD + r.stats.trD + r.stats.turns * 3 * FT;
 		// turning spaces made: one per lane end it turns at
 		const spaces = (r: PlanResult) => r.steps.filter((st) => st.kind === 'plow' && /^Lane \d/.test(st.label)).length;
-		const covMax = Math.max(...rs.map((r) => r.stats.coverage));
+		// Keith: the rule checker has the last word. Among the tries that clear about as much as any, only
+		// those with the fewest rule breaks are kept
+		const cov0 = Math.max(...rs.map((r) => r.stats.coverage));
+		const breaks = new Map<PlanResult, number>();
+		for (const r of rs) {
+			if (r.stats.coverage < cov0 - 0.1) continue;
+			const sts = r.steps.map((st) => ({ ...st, pts: st.pts.slice() }));
+			centreSpins(sts, pivotBack(P0.machineLen));
+			breaks.set(r, verifyRun({ steps: sts, areas: [{ outer: area.outer, holes: area.holes ?? [] }], paths: [], dock: null, width: P0.width, machineLen: P0.machineLen, machineWid: P0.machineWid, back: pivotBack(P0.machineLen), radius: P0.radius, fanRadius: P0.fanRadius ?? 0.9 }).length);
+		}
+		const brMin = Math.min(...breaks.values());
+		const rs2 = rs.filter((r) => breaks.get(r) === brMin);
+		const covMax = Math.max(...rs2.map((r) => r.stats.coverage));
 		// Keith prefers the fewest turning spaces: a plan that clears nearly as much with fewer of them wins
-		const ok = rs.filter((r) => r.stats.coverage >= covMax - 0.04);
+		const ok = rs2.filter((r) => r.stats.coverage >= covMax - 0.04);
 		const bMin = Math.min(...ok.map((r) => r.stats.badSpin));
 		const ok2 = ok.filter((r) => r.stats.badSpin <= bMin + 1);
 		const b = ok2.reduce((x, y) => (spaces(y) < spaces(x) || (spaces(y) === spaces(x) && effort(y) < effort(x)) ? y : x));
@@ -2186,8 +2199,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	let curNode: PNode | null = null,
 		curD = 0;
 	const raw: Step[] = [];
-	const move = (kind: StepKind, pts: Pt[], label: string) => {
-		if (polyLen(pts) > 0.01) raw.push({ kind, pts, label });
+	const move = (kind: StepKind, pts: Pt[], label: string, h1?: number) => {
+		if (polyLen(pts) > 0.01) raw.push(h1 === undefined ? { kind, pts, label } : { kind, pts, label, h1 });
 	};
 	const pivot = (at: Pt, heading: number, label: string) => {
 		const onPad = hubD >= 0 && len(sub(at, hub)) < 0.05;
@@ -2215,13 +2228,16 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			bestF = 0;
 		// the lane right beside first; if that is already clear, the next one over (a wider easing)
 		for (const k of [1, 2, 3]) {
-			const E2 = 1.2 + 1.4 * k;
+			// Keith: no curve on fresh snow tighter than the curve setting. It eases over on a gentle S
+			// (a cosine, no tighter than R anywhere) that long
+			const E2 = Math.PI * Math.sqrt((k * s * R) / 2);
 			if (L < 2 * E2 + 1.5) break;
 			for (const sg of [1, -1]) {
-				const off = (d: number) => {
+				const offAt = (d: number, o: number) => {
 					const q = pointAt(back, d);
-					return add(q.p, mul(left(dir(q.h)), sg * k * s));
+					return add(q.p, mul(left(dir(q.h)), sg * o));
 				};
+				const off = (d: number) => offAt(d, k * s);
 				const mid: Pt[] = [];
 				let ok = true;
 				for (let d = E2; d <= L - E2 + 1e-9; d += 0.5) {
@@ -2242,7 +2258,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				if (f > bestF + 0.5 && f >= Math.max(1.5, 0.4 * (L - 2 * E2))) {
 					bestF = f;
 					// on and off its own track a little way from each end, so it leaves heading the same way
-					bestLine = [back[0], pointAt(back, 0.6).p, ...mid, pointAt(back, L - 0.6).p, back[back.length - 1]];
+					const ease = (d0: number, d1: number) => {
+						const e: Pt[] = [];
+						for (let x = 0.3; x < E2 - 1e-9; x += 0.3) e.push(offAt(d0 + ((d1 - d0) * x) / E2, (k * s * (1 - Math.cos((Math.PI * x) / E2))) / 2));
+						return e;
+					};
+					bestLine = [back[0], ...ease(0, E2), ...mid, ...ease(L, L - E2).reverse(), back[back.length - 1]];
 				}
 			}
 			if (bestLine) break;
@@ -2739,6 +2760,32 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 	 * target, so kept until it moves or plows. */
 	let escKey = '',
 		escVal: { out: Step[]; X: Pt } | null = null;
+	/** From the front at p0 facing h0: curve off forwards over cleared ground (no spin on the way, the
+	 *  body kept off snow) until there is room for a full spin. The tightest way there, or null. */
+	function curveOff(p0: Pt, h0: number): { pts: Pt[]; X: Pt; c: number; h: number } | null {
+		const c0 = add(p0, mul(dir(h0), -BACK)),
+			behindL = P.machineLen - BACK;
+		let res: { pts: Pt[]; X: Pt; c: number; h: number } | null = null;
+		for (const r of [0.5, 0.9, 1.4, 2.5])
+			for (const sg of [1, -1]) {
+				const O = add(c0, mul(left(dir(h0)), sg * r));
+				const pts: Pt[] = [p0];
+				for (let th = 0.05; th <= Math.PI * 0.75; th += 0.05) {
+					const v = sub(c0, O),
+						cs = Math.cos(sg * th),
+						sn = Math.sin(sg * th);
+					const C: Pt = add(O, [v[0] * cs - v[1] * sn, v[0] * sn + v[1] * cs]),
+						hh = h0 + sg * th;
+					if (!spinWay(Ef, C, hh, hh, BACK, behindL, P.machineWid / 2)) break;
+					pts.push(add(C, mul(dir(hh), BACK)));
+					if (spinIn(C)) {
+						if (!res || r * th < res.c) res = { pts, X: C, c: r * th, h: hh };
+						break;
+					}
+				}
+			}
+		return res;
+	}
 	function escape(): { out: Step[]; X: Pt } | null {
 		const { p, h } = pose;
 		const key = `${navVer}:${raw.length}:${p[0]}:${p[1]}:${h}:${lastPlow ? lastPlow.length + ':' + lastPlow[0][0] : '-'}`;
@@ -2790,9 +2837,12 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			let aside: { q: Pt; Z: Pt; h2: number; c: number; st: Step | null } | null = null;
 			const best = behind ? behind.d : ahead ? ahead.d : Infinity;
 			for (let dd = BACK; dd <= Math.min(L, BACK + best); dd += 0.1) {
+				// facing the way it came (the track runs backwards from here); without backing up at all, the
+				// spin centre is straight behind the front, facing as it is now (the track may curve)
 				const tq = pointAt(track, dd),
-					q = tq.p,
-					hq = tq.h + Math.PI; // facing the way it came: the track runs backwards from here
+					still = dd <= BACK + 0.05,
+					q = still ? add(p, mul(dir(h), -BACK)) : tq.p,
+					hq = still ? h : tq.h + Math.PI;
 				if (dd > ownL && !clearRun(tail, q)) break;
 				for (const sg of [1, -1]) {
 					const h2 = hq + (sg * Math.PI) / 2;
@@ -2811,32 +2861,23 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			}
 			// or curve off forwards onto cleared ground beside it (no spin on the way, the body stays on
 			// cleared ground) until there is room for a full spin
-			let arcOut: { pts: Pt[]; X: Pt; c: number; h: number } | null = null;
-			{
-				const c0 = add(p, mul(dir(h), -BACK)),
-					behindL = P.machineLen - BACK;
-				for (const r of [0.5, 0.9, 1.4])
-					for (const sg of [1, -1]) {
-						const O = add(c0, mul(left(dir(h)), sg * r));
-						const pts: Pt[] = [p];
-						for (let th = 0.05; th <= Math.PI * 0.75; th += 0.05) {
-							const v = sub(c0, O),
-								cs = Math.cos(sg * th),
-								sn = Math.sin(sg * th);
-							const C: Pt = add(O, [v[0] * cs - v[1] * sn, v[0] * sn + v[1] * cs]),
-								hh = h + sg * th;
-							if (!spinWay(Ef, C, hh, hh, BACK, behindL, P.machineWid / 2)) break;
-							pts.push(add(C, mul(dir(hh), BACK)));
-							if (spinIn(C)) {
-								const c = r * th;
-								if (!arcOut || c < arcOut.c) arcOut = { pts, X: C, c: r * th, h: hh };
-								break;
-							}
-						}
-					}
-			}
+			const arcOut = curveOff(p, h);
+			// Keith: back only a little. Where the first room to spin is far back along the track, back up
+			// a little (6 m at most) and curve off forwards onto the cleared ground beside it instead
+			let backArc: { d: number; arc: { pts: Pt[]; X: Pt; c: number; h: number }; c: number } | null = null;
+			if (Math.min(best, aside ? aside.c : Infinity, arcOut ? arcOut.c : Infinity) > 6)
+				for (let d = 0.2; d <= Math.min(6, L) && !backArc; d += 0.2) {
+					const tq = pointAt(track, d);
+					if (d > ownL && !clearRun(tail, tq.p)) break;
+					const a = curveOff(tq.p, tq.h + Math.PI);
+					if (a) backArc = { d, arc: a, c: d + a.c };
+				}
 			const bestAside = aside ? aside.c : Infinity;
-			if (arcOut && arcOut.c < Math.min(best, bestAside)) {
+			if (backArc) {
+				out.push({ kind: 'reverse', pts: slice(track, 0, backArc.d), label: own ? 'Back up a little along the pass just plowed' : 'Back up a little on cleared ground' });
+				out.push({ kind: 'transit', pts: backArc.arc.pts, label: 'Curve off onto cleared ground', h1: backArc.arc.h });
+				X = backArc.arc.X;
+			} else if (arcOut && arcOut.c < Math.min(best, bestAside)) {
 				out.push({ kind: 'transit', pts: arcOut.pts, label: 'Curve off onto cleared ground', h1: arcOut.h });
 				X = arcOut.X;
 			} else if (aside && aside.c < best) {
@@ -4485,6 +4526,17 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 				sync();
 				at = L - pr.b;
 			}
+			// the prongs as plowed: both spins must keep the body off snow (as the rule checker sees it), or
+			// it doesn't turn here
+			{
+				const hXY = len(sub(Y, X)) > 0.05 ? angOf(sub(Y, X)) : E0.h;
+				const spinFits = (c: Pt, f: number, t: number) => spinOK(Ef, c, halfFoot, Infinity, SLIVER) || spinWay(Ef, c, f, t, BACK, P.machineLen - BACK, P.machineWid / 2) !== 0;
+				if (!((len(sub(Y, X)) <= 0.05 || spinFits(X, E0.h, hXY)) && spinFits(Y, hXY, angOf(u1)))) {
+					if (at < L - 0.02) move('transit', slice(track, at, L), 'Drive on over cleared ground');
+					sync();
+					return null;
+				}
+			}
 			// to the spin spot on this lane, spin, straight across, spin onto the next lane
 			if (at > L - dX + 0.02) move('reverse', slice(track, L - dX, at).reverse(), 'Back up into the turning space');
 			else if (at < L - dX - 0.02) move('transit', slice(track, at, L - dX), 'Drive on into the turning space');
@@ -4500,6 +4552,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 			sync();
 			return Y;
 		};
+		/** Keith: back up only a little (the rule checker allows 6 m in one go) */
+		const MAX_BACK = 6;
 		const stubPad = (track: Pt[], side: number) => {
 			const L = polyLen(track),
 				E = pointAt(track, L),
@@ -4536,6 +4590,8 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					pts = c;
 				}
 				if (!pts) continue;
+				// Keith: back only a little. It backs out of this curve and along the lane to the next one
+				if (polyLen(pts) + Math.abs(D - prevD) > MAX_BACK) continue;
 				// back along its own tracks to where this S-curve starts
 				sync();
 				if (prevStub) {
@@ -4590,8 +4646,22 @@ function planOne(area: Area, entry: Pt, opts: Partial<PlanOptions> = {}, dock: P
 					}
 				}
 				if (at < 0) continue;
-				// Keith: never back a long way down a cleared lane. Where the first room to turn is far back,
-				// carve a turning space here first (prongs to the side with snow), as at any lane end
+				// Keith: never back a long way down a cleared lane. Back only a little, then curve off forwards
+				// onto the cleared ground beside the lane (body kept off snow) into room to spin
+				{
+					let bestArc: { d: number; pts: Pt[]; h: number; c: number } | null = null;
+					for (let d = at; d >= Math.max(0, at - MAX_BACK) && !bestArc; d -= 0.2) {
+						const P2 = pointAt(T, d),
+							a = curveOff(P2.p, P2.h);
+						if (a) bestArc = { d, pts: a.pts, h: a.h, c: at - d + a.c };
+					}
+					if (bestArc) {
+						if (at - bestArc.d > 0.05) move('reverse', slice(T, bestArc.d, at).reverse(), 'Back up a little along the lane');
+						move('transit', bestArc.pts, 'Curve off onto cleared ground, into room to turn', bestArc.h);
+						sync();
+						return;
+					}
+				}
 				for (let d = at - 0.2; d >= 0; d -= 0.1) {
 					const q = pointAt(T, d).p;
 					if (spinIn(q)) {

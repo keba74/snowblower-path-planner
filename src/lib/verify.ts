@@ -149,26 +149,34 @@ export function verifyRun(V: VerifyInput): Violation[] {
 		}
 		return { m2: seen.size * CELL * CELL, first };
 	};
-	/** snow (m²) under the body as it turns from h0 to h1 round c (the way given, or the shorter way) */
+	/** snow (m²) under the body as it turns from h0 to h1 round c (the way given, or the shorter way):
+	 *  a cell counts when its centre passes under the body */
 	const sweepSnow = (c: Pt, h0: number, h1: number, way?: number) => {
 		let d = wrap(h1 - h0);
 		if (way && Math.sign(d) !== way && Math.abs(d) > 1e-6) d += way * 2 * Math.PI;
-		const n = Math.max(1, Math.ceil(Math.abs(d) / 0.08)),
-			seen = new Set<number>();
+		const n = Math.max(1, Math.ceil(Math.abs(d) / 0.05));
 		const front = V.back,
 			rear = V.machineLen - V.back,
-			side = V.machineWid / 2;
-		for (let s = 0; s <= n; s++) {
-			const h = h0 + (d * s) / n,
-				u: Pt = [Math.cos(h), Math.sin(h)],
-				w: Pt = [-u[1], u[0]];
-			for (let a = -rear; a <= front + 1e-9; a += CELL * 0.7)
-				for (let b = -side; b <= side + 1e-9; b += CELL * 0.7) {
-					const k = cell([c[0] + u[0] * a + w[0] * b, c[1] + u[1] * a + w[1] * b]);
-					if (snowAt(k)) seen.add(k);
+			side = V.machineWid / 2,
+			R = Math.hypot(Math.max(front, rear), side);
+		let m2 = 0;
+		for (let j = Math.floor((c[1] - R - y0) / CELL); j <= Math.floor((c[1] + R - y0) / CELL); j++)
+			for (let i = Math.floor((c[0] - R - x0) / CELL); i <= Math.floor((c[0] + R - x0) / CELL); i++) {
+				if (i < 0 || j < 0 || i >= nx || j >= ny || !snowAt(j * nx + i)) continue;
+				const dx = x0 + (i + 0.5) * CELL - c[0],
+					dy = y0 + (j + 0.5) * CELL - c[1];
+				if (dx * dx + dy * dy > R * R) continue;
+				for (let s = 0; s <= n; s++) {
+					const h = h0 + (d * s) / n,
+						a = Math.cos(h) * dx + Math.sin(h) * dy,
+						b = -Math.sin(h) * dx + Math.cos(h) * dy;
+					if (a <= front && a >= -rear && Math.abs(b) <= side) {
+						m2 += CELL * CELL;
+						break;
+					}
 				}
-		}
-		return seen.size * CELL * CELL;
+			}
+		return m2;
 	};
 	const circleSnow = (c: Pt, r: number) => {
 		let m2 = 0;
@@ -206,8 +214,11 @@ export function verifyRun(V: VerifyInput): Violation[] {
 		if (st.pts.length < 2) return;
 		const L = len(st.pts);
 		const path = /pathway|dock/i.test(st.label);
+		// a sliver along the blade's edge (one grid cell, 4 in) doesn't count: Keith, small slivers don't
+		// block a back-up
+		const edgeIn = hw - 2 * CELL;
 		if (st.kind === 'reverse') {
-			const sn = snowUnder(st.pts, hw - CELL);
+			const sn = snowUnder(st.pts, edgeIn);
 			if (sn.m2 > SLIVER) out.push({ rule: 'backInSnow', step: idx, at: sn.first!, note: `backs over ${(sn.m2 * 10.764).toFixed(0)} sq ft of snow` });
 			// (a hair over, where a lane runs right up to the edge, is the grid, not the machine)
 			const outside = walk(st.pts, 0.2).find((q) => !insideAny(q.p) && !onPath(q.p) && edgeDist(q.p) > 0.2);
@@ -219,18 +230,23 @@ export function verifyRun(V: VerifyInput): Violation[] {
 		} else {
 			endBack();
 			if (st.kind === 'transit') {
-				const sn = snowUnder(st.pts, hw - 2 * CELL);
-				if (sn.m2 > 0.15) out.push({ rule: 'driveOnSnow', step: idx, at: sn.first!, note: `drives over ${(sn.m2 * 10.764).toFixed(0)} sq ft of snow without plowing` });
+				const sn = snowUnder(st.pts, edgeIn);
+				if (sn.m2 > SLIVER) out.push({ rule: 'driveOnSnow', step: idx, at: sn.first!, note: `drives over ${(sn.m2 * 10.764).toFixed(0)} sq ft of snow without plowing` });
 			} else {
-				// curves on fresh snow: the turn over about half a metre, where the ground ahead is still snow
+				// curves on fresh snow: the turn between the metre before and the metre after each point (about
+				// the machine's length, so a jog of a few centimetres isn't read as a sharp turn), where the
+				// ground is still snow
 				const fan = /prong|turning space|fan|trident/i.test(st.label);
 				const lim = (fan ? V.fanRadius : V.radius) * 0.8;
 				const w = walk(st.pts, 0.05);
-				const win = 10;
+				const win = 20;
 				for (let i = win; i + win < w.length; i += 2) {
-					const dh = Math.abs(wrap(w[i + win].h - w[i - win].h));
+					const a = w[i - win].p,
+						m = w[i].p,
+						b = w[i + win].p;
+					const dh = Math.abs(wrap(Math.atan2(b[1] - m[1], b[0] - m[0]) - Math.atan2(m[1] - a[1], m[0] - a[0])));
 					if (dh < 1e-3) continue;
-					const r = (2 * win * 0.05) / dh;
+					const r = (Math.hypot(b[0] - m[0], b[1] - m[1]) + Math.hypot(m[0] - a[0], m[1] - a[1])) / 2 / dh;
 					if (r < lim && snowAt(cell(w[i].p))) {
 						out.push({ rule: 'tightCurve', step: idx, at: w[i].p, note: `curves at ${(r / 0.3048).toFixed(0)} ft on fresh snow (limit ${((fan ? V.fanRadius : V.radius) / 0.3048).toFixed(0)} ft)` });
 						break;
